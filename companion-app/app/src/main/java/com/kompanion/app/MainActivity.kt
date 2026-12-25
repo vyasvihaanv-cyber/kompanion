@@ -7,9 +7,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.LibraryBooks
-import androidx.compose.material.icons.filled.CloudQueue
-import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -57,9 +57,9 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
 
     val tabs = remember {
         listOf(
-            NavTab("Browse", Icons.Default.Explore),
-            NavTab("Queue", Icons.Default.CloudQueue),
-            NavTab("Catalogs", Icons.AutoMirrored.Filled.LibraryBooks),
+            NavTab("Browse", Icons.Default.Search),
+            NavTab("Queue", Icons.AutoMirrored.Filled.List),
+            NavTab("Catalogs", Icons.Default.Menu),
             NavTab("Settings", Icons.Default.Settings),
         )
     }
