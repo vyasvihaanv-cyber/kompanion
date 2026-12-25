@@ -1,0 +1,12 @@
+.git/
+.env*
+test/
+data/
+firestore.rules
+firebase-blueprint.json
+.firebaserc
+*.log
+*.map
+*.d.ts
+*.tsbuildinfo
+.DS_Store

@@ -45,9 +45,15 @@ function Kompanion:init()
     self.ui.menu:registerToMainMenu(self)
 end
 
+local DEFAULT_RELAY_URL = "https://kompanion-relay-aqc3hxahnq-as.a.run.app"
+
 function Kompanion:getConfig()
+    local savedUrl = self.settings:readSetting("relay_url")
+    if not savedUrl or savedUrl == "" then
+        savedUrl = DEFAULT_RELAY_URL
+    end
     return {
-        relay_url = self.settings:readSetting("relay_url") or "",
+        relay_url = savedUrl,
         api_token = self.settings:readSetting("api_token") or "",
         device_id = self.settings:readSetting("device_id") or "default",
         download_dir = self.settings:readSetting("download_dir") or defaultDownloadDir(),

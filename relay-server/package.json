@@ -1,14 +1,17 @@
 {
   "name": "kompanion-relay",
-  "version": "1.0.0",
-  "description": "Self-hosted ID-only book queue relay server for Kompanion (Android companion + KOReader plugin)",
+  "version": "1.1.0",
+  "description": "Cloud Run + Firestore ID-only book queue relay and web portal for Kompanion (Android companion + KOReader plugin)",
   "type": "module",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test test/server.test.js"
   },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   }
 }

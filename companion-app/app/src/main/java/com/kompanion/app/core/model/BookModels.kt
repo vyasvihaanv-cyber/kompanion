@@ -97,8 +97,10 @@ data class CatalogsResponse(
     val catalogs: List<OpdsCatalogConfig> = emptyList(),
 )
 
+const val DEFAULT_RELAY_URL = "https://kompanion-relay-aqc3hxahnq-as.a.run.app"
+
 data class RelayConfig(
-    val relayUrl: String = "",
+    val relayUrl: String = DEFAULT_RELAY_URL,
     val apiToken: String = "",
     val deviceId: String = "default",
 )

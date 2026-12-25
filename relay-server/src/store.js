@@ -26,6 +26,14 @@ const INTERNET_ARCHIVE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+export function hashSyncKey(rawKey) {
+  return crypto.createHash('sha256').update(String(rawKey)).digest('hex');
+}
+
+export function generateSyncKey() {
+  return `kmp_${crypto.randomBytes(16).toString('hex')}`;
+}
+
 export function normalizeDeviceId(raw) {
   const value = typeof raw === 'string' && raw.trim() ? raw.trim() : 'default';
   if (!DEVICE_ID_RE.test(value)) {
@@ -223,8 +231,9 @@ export function validateCatalogsInput(body) {
 
 export class RelayStore {
   constructor(dataFile) {
+    this.backend = 'file';
     this.dataFile = path.resolve(dataFile || './data/store.json');
-    this.state = { items: [], catalogsByDevice: {} };
+    this.state = { items: [], catalogsByOwner: {}, syncKeys: {} };
     this._load();
   }
 
@@ -235,15 +244,19 @@ export class RelayStore {
         const parsed = JSON.parse(raw);
         this.state = {
           items: Array.isArray(parsed.items) ? parsed.items : [],
-          catalogsByDevice:
-            parsed.catalogsByDevice && typeof parsed.catalogsByDevice === 'object'
-              ? parsed.catalogsByDevice
+          catalogsByOwner:
+            parsed.catalogsByOwner && typeof parsed.catalogsByOwner === 'object'
+              ? parsed.catalogsByOwner
+              : {},
+          syncKeys:
+            parsed.syncKeys && typeof parsed.syncKeys === 'object'
+              ? parsed.syncKeys
               : {},
         };
       }
     } catch (err) {
       console.warn(`[kompanion-relay] Failed to load ${this.dataFile}, starting empty:`, err.message);
-      this.state = { items: [], catalogsByDevice: {} };
+      this.state = { items: [], catalogsByOwner: {}, syncKeys: {} };
     }
   }
 
@@ -255,9 +268,14 @@ export class RelayStore {
     fs.renameSync(tmpPath, this.dataFile);
   }
 
-  listItems({ deviceId = 'default', status = null } = {}) {
+  _catalogKey(ownerId, deviceId) {
+    return `${ownerId}::${deviceId}`;
+  }
+
+  async listItems({ ownerId = 'default-owner', deviceId = 'default', status = null } = {}) {
     return this.state.items
       .filter((item) => {
+        if ((item.ownerId || 'default-owner') !== ownerId) return false;
         if (item.device_id !== deviceId) return false;
         if (status && item.status !== status) return false;
         return true;
@@ -269,9 +287,10 @@ export class RelayStore {
       });
   }
 
-  enqueue(input) {
+  async enqueue(ownerId, input) {
     const existing = this.state.items.find(
       (item) =>
+        (item.ownerId || 'default-owner') === ownerId &&
         (item.status === 'pending' || item.status === 'downloading') &&
         item.device_id === input.device_id &&
         item.source === input.source &&
@@ -288,6 +307,7 @@ export class RelayStore {
     const maxSeq = this.state.items.reduce((acc, it) => Math.max(acc, it.seq || 0), 0);
     const item = {
       queue_id: crypto.randomUUID(),
+      ownerId,
       seq: maxSeq + 1,
       device_id: input.device_id,
       source: input.source,
@@ -310,8 +330,10 @@ export class RelayStore {
     return { item, deduplicated: false };
   }
 
-  updateItem(queueId, patch) {
-    const idx = this.state.items.findIndex((item) => item.queue_id === queueId);
+  async updateItem(ownerId, queueId, patch) {
+    const idx = this.state.items.findIndex(
+      (item) => item.queue_id === queueId && (item.ownerId || 'default-owner') === ownerId
+    );
     if (idx === -1) return null;
 
     const current = this.state.items[idx];
@@ -328,17 +350,20 @@ export class RelayStore {
     return updated;
   }
 
-  deleteItem(queueId) {
-    const idx = this.state.items.findIndex((item) => item.queue_id === queueId);
+  async deleteItem(ownerId, queueId) {
+    const idx = this.state.items.findIndex(
+      (item) => item.queue_id === queueId && (item.ownerId || 'default-owner') === ownerId
+    );
     if (idx === -1) return false;
     this.state.items.splice(idx, 1);
     this._persist();
     return true;
   }
 
-  bulkDelete({ deviceId = 'default', status = null } = {}) {
+  async bulkDelete({ ownerId = 'default-owner', deviceId = 'default', status = null } = {}) {
     const before = this.state.items.length;
     this.state.items = this.state.items.filter((item) => {
+      if ((item.ownerId || 'default-owner') !== ownerId) return true;
       if (item.device_id !== deviceId) return true;
       if (status && item.status !== status) return true;
       return false;
@@ -350,14 +375,37 @@ export class RelayStore {
     return deletedCount;
   }
 
-  getCatalogs(deviceId = 'default') {
-    const list = this.state.catalogsByDevice[deviceId];
+  async getCatalogs(ownerId = 'default-owner', deviceId = 'default') {
+    const list = this.state.catalogsByOwner[this._catalogKey(ownerId, deviceId)];
     return Array.isArray(list) ? list : [];
   }
 
-  setCatalogs(deviceId = 'default', catalogs = []) {
-    this.state.catalogsByDevice[deviceId] = catalogs;
+  async setCatalogs(ownerId = 'default-owner', deviceId = 'default', catalogs = []) {
+    this.state.catalogsByOwner[this._catalogKey(ownerId, deviceId)] = catalogs;
     this._persist();
     return catalogs;
+  }
+
+  async createOrRotateSyncKey(ownerId, label = 'default') {
+    for (const [keyHash, rec] of Object.entries(this.state.syncKeys)) {
+      if (rec.ownerId === ownerId) {
+        delete this.state.syncKeys[keyHash];
+      }
+    }
+    const syncKey = generateSyncKey();
+    const createdAt = new Date().toISOString();
+    this.state.syncKeys[hashSyncKey(syncKey)] = {
+      ownerId,
+      label: String(label || 'default').slice(0, 64),
+      created_at: createdAt,
+    };
+    this._persist();
+    return { sync_key: syncKey, created_at: createdAt };
+  }
+
+  async resolveSyncKeyOwner(rawKey) {
+    if (typeof rawKey !== 'string' || !rawKey.startsWith('kmp_')) return null;
+    const rec = this.state.syncKeys[hashSyncKey(rawKey)];
+    return rec ? rec.ownerId : null;
   }
 }

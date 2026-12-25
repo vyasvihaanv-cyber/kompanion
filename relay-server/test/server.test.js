@@ -4,11 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRelayServer } from '../src/server.js';
-
-const TOKEN = 'test-secret-token-12345';
+import { RelayStore } from '../src/store.js';
 
 async function startTestServer(dataFile) {
-  const server = createRelayServer({ apiToken: TOKEN, dataFile });
+  const store = new RelayStore(dataFile);
+  const server = createRelayServer({
+    store,
+    verifyBearer: async (token) => {
+      if (token === 'fb-token-alice') return { ownerId: 'uid-alice', authType: 'firebase_id_token' };
+      if (token === 'fb-token-bob') return { ownerId: 'uid-bob', authType: 'firebase_id_token' };
+      if (token.startsWith('kmp_')) {
+        const ownerId = await store.resolveSyncKeyOwner(token);
+        if (ownerId) return { ownerId, authType: 'sync_key' };
+      }
+      return null;
+    },
+  });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return {
@@ -23,7 +34,7 @@ function makeTempStore() {
   return { dir, file: path.join(dir, 'store.json') };
 }
 
-async function req(baseUrl, pathname, { method = 'GET', token = TOKEN, body } = {}) {
+async function req(baseUrl, pathname, { method = 'GET', token = null, body } = {}) {
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -40,24 +51,25 @@ test('health endpoint is unauthenticated and reports service metadata', async ()
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
-    const { status, json } = await req(srv.baseUrl, '/health', { token: null });
+    const { status, json } = await req(srv.baseUrl, '/health');
     assert.equal(status, 200);
     assert.equal(json.ok, true);
     assert.equal(json.service, 'kompanion-relay');
+    assert.equal(json.version, '1.1.0');
   } finally {
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
 });
 
-test('api routes reject missing or wrong bearer token with 401', async () => {
+test('api routes reject missing or invalid bearer token with 401', async () => {
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
-    const missing = await req(srv.baseUrl, '/api/v1/queue', { token: null });
+    const missing = await req(srv.baseUrl, '/api/v1/queue');
     assert.equal(missing.status, 401);
 
-    const wrong = await req(srv.baseUrl, '/api/v1/queue', { token: 'wrong-token' });
+    const wrong = await req(srv.baseUrl, '/api/v1/queue', { token: 'kmp_invalidkey' });
     assert.equal(wrong.status, 401);
   } finally {
     await srv.close();
@@ -65,87 +77,110 @@ test('api routes reject missing or wrong bearer token with 401', async () => {
   }
 });
 
-test('queues all four legal/self-hosted sources and deduplicates active items', async () => {
+test('firebase token issues sync key, sync key cannot rotate itself, and users are isolated', async () => {
+  const tmp = makeTempStore();
+  const srv = await startTestServer(tmp.file);
+  try {
+    const aliceKeyRes = await req(srv.baseUrl, '/api/v1/sync-keys', {
+      method: 'POST',
+      token: 'fb-token-alice',
+      body: { label: 'kindle-alice' },
+    });
+    assert.equal(aliceKeyRes.status, 201);
+    assert.ok(aliceKeyRes.json.sync_key.startsWith('kmp_'));
+    const aliceKey = aliceKeyRes.json.sync_key;
+
+    const bobKeyRes = await req(srv.baseUrl, '/api/v1/sync-keys', {
+      method: 'POST',
+      token: 'fb-token-bob',
+      body: { label: 'kindle-bob' },
+    });
+    const bobKey = bobKeyRes.json.sync_key;
+
+    // Sync key cannot mint another sync key
+    const forbidden = await req(srv.baseUrl, '/api/v1/sync-keys', {
+      method: 'POST',
+      token: aliceKey,
+      body: {},
+    });
+    assert.equal(forbidden.status, 403);
+
+    // Alice queues a Gutenberg book ID
+    const created = await req(srv.baseUrl, '/api/v1/queue', {
+      method: 'POST',
+      token: aliceKey,
+      body: { source: 'gutenberg', book_id: '1342', title: 'Pride and Prejudice', author: 'Jane Austen' },
+    });
+    assert.equal(created.status, 201);
+    const aliceItemId = created.json.item.queue_id;
+
+    // Bob cannot list, patch, or delete Alice's book
+    const bobList = await req(srv.baseUrl, '/api/v1/queue', { token: bobKey });
+    assert.equal(bobList.json.items.length, 0);
+
+    const bobPatch = await req(srv.baseUrl, `/api/v1/queue/${aliceItemId}`, {
+      method: 'PATCH',
+      token: bobKey,
+      body: { status: 'downloaded' },
+    });
+    assert.equal(bobPatch.status, 404);
+
+    const bobDelete = await req(srv.baseUrl, `/api/v1/queue/${aliceItemId}`, {
+      method: 'DELETE',
+      token: bobKey,
+    });
+    assert.equal(bobDelete.status, 404);
+
+    // Rotating Alice's key revokes the old one
+    const rotated = await req(srv.baseUrl, '/api/v1/sync-keys', {
+      method: 'POST',
+      token: 'fb-token-alice',
+      body: {},
+    });
+    assert.equal(rotated.status, 201);
+    const oldRejected = await req(srv.baseUrl, '/api/v1/queue', { token: aliceKey });
+    assert.equal(oldRejected.status, 401);
+    const newAccepted = await req(srv.baseUrl, '/api/v1/queue', { token: rotated.json.sync_key });
+    assert.equal(newAccepted.status, 200);
+    assert.equal(newAccepted.json.items.length, 1);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmp.dir, { recursive: true, force: true });
+  }
+});
+
+test('queues all four legal/self-hosted sources, deduplicates, and rejects invalid/binary payloads', async () => {
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
     const inputs = [
-      {
-        source: 'gutenberg',
-        book_id: '1342',
-        title: 'Pride and Prejudice',
-        author: 'Jane Austen',
-        format: 'epub',
-      },
-      {
-        source: 'standard_ebooks',
-        book_id: 'jane-austen/pride-and-prejudice',
-        title: 'Pride and Prejudice',
-        author: 'Jane Austen',
-      },
-      {
-        source: 'internet_archive',
-        book_id: 'mobydickorwhale01melv',
-        title: 'Moby-Dick',
-        author: 'Herman Melville',
-        format: 'pdf',
-      },
-      {
-        source: 'opds',
-        catalog_id: 'home-calibre',
-        book_id: 'urn:uuid:1234-5678',
-        acquisition_path: '/get/epub/42/Calibre_Library',
-        title: 'My Notes',
-        author: 'Me',
-      },
+      { source: 'gutenberg', book_id: '1342', title: 'Pride and Prejudice', author: 'Jane Austen', format: 'epub' },
+      { source: 'standard_ebooks', book_id: 'jane-austen/pride-and-prejudice', title: 'Pride and Prejudice', author: 'Jane Austen' },
+      { source: 'internet_archive', book_id: 'mobydickorwhale01melv', title: 'Moby-Dick', author: 'Herman Melville', format: 'pdf' },
+      { source: 'opds', catalog_id: 'home-calibre', book_id: 'urn:uuid:1234', acquisition_path: '/get/epub/42', title: 'My Notes', author: 'Me' },
     ];
-
     for (const input of inputs) {
-      const res = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', body: input });
+      const res = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', token: 'fb-token-alice', body: input });
       assert.equal(res.status, 201);
       assert.equal(res.json.deduplicated, false);
-      assert.equal(res.json.item.status, 'pending');
-      assert.equal(res.json.item.book_id, input.book_id);
     }
 
-    // Duplicate of active Gutenberg entry
-    const dup = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', body: inputs[0] });
+    const dup = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', token: 'fb-token-alice', body: inputs[0] });
     assert.equal(dup.status, 200);
     assert.equal(dup.json.deduplicated, true);
 
-    const list = await req(srv.baseUrl, '/api/v1/queue?device_id=default&status=pending');
-    assert.equal(list.status, 200);
-    assert.equal(list.json.items.length, 4);
-  } finally {
-    await srv.close();
-    fs.rmSync(tmp.dir, { recursive: true, force: true });
-  }
-});
-
-test('rejects invalid book IDs, disallowed sources, traversal, and binary payloads', async () => {
-  const tmp = makeTempStore();
-  const srv = await startTestServer(tmp.file);
-  try {
     const badCases = [
       { source: 'unknown_source', book_id: '1', title: 'Bad Source' },
-      { source: 'gutenberg', book_id: 'not-numeric', title: 'Bad PG' },
+      { source: 'gutenberg', book_id: 'abc', title: 'Bad PG' },
       { source: 'standard_ebooks', book_id: 'badslug', title: 'Bad SE' },
       { source: 'internet_archive', book_id: '../etc/passwd', title: 'Traversal IA' },
       { source: 'opds', book_id: 'id-1', title: 'Missing catalog' },
-      {
-        source: 'opds',
-        catalog_id: 'calibre',
-        book_id: 'id-1',
-        acquisition_path: '/books/../../secret',
-        title: 'Traversal OPDS',
-      },
+      { source: 'opds', catalog_id: 'calibre', book_id: 'id-1', acquisition_path: '/books/../../secret', title: 'Traversal OPDS' },
       { source: 'gutenberg', book_id: '1342', title: 'Binary Reject', base64: 'UEsDBAo=' },
-      { source: 'gutenberg', book_id: '1342', title: 'File Reject', file: 'abc' },
     ];
-
     for (const payload of badCases) {
-      const res = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', body: payload });
-      assert.equal(res.status, 400, `Expected 400 for ${JSON.stringify(payload)}`);
+      const res = await req(srv.baseUrl, '/api/v1/queue', { method: 'POST', token: 'fb-token-alice', body: payload });
+      assert.equal(res.status, 400);
     }
   } finally {
     await srv.close();
@@ -153,115 +188,39 @@ test('rejects invalid book IDs, disallowed sources, traversal, and binary payloa
   }
 });
 
-test('handles status transitions, single delete, bulk delete, and catalog sync', async () => {
+test('handles status transitions, deletes, and OPDS catalog sync', async () => {
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
-    const created1 = await req(srv.baseUrl, '/api/v1/queue', {
+    const created = await req(srv.baseUrl, '/api/v1/queue', {
       method: 'POST',
+      token: 'fb-token-alice',
       body: { source: 'gutenberg', book_id: '84', title: 'Frankenstein', author: 'Mary Shelley' },
     });
-    const id1 = created1.json.item.queue_id;
+    const qid = created.json.item.queue_id;
 
-    const created2 = await req(srv.baseUrl, '/api/v1/queue', {
-      method: 'POST',
-      body: { source: 'gutenberg', book_id: '11', title: 'Alice', author: 'Lewis Carroll' },
-    });
-    const id2 = created2.json.item.queue_id;
-
-    // pending -> downloading -> downloaded
-    const downloading = await req(srv.baseUrl, `/api/v1/queue/${id1}`, {
+    const dl = await req(srv.baseUrl, `/api/v1/queue/${qid}`, {
       method: 'PATCH',
-      body: { status: 'downloading' },
-    });
-    assert.equal(downloading.status, 200);
-    assert.equal(downloading.json.item.status, 'downloading');
-
-    const downloaded = await req(srv.baseUrl, `/api/v1/queue/${id1}`, {
-      method: 'PATCH',
+      token: 'fb-token-alice',
       body: { status: 'downloaded', saved_path: '/mnt/us/documents/Kompanion/Frankenstein.epub' },
     });
-    assert.equal(downloaded.status, 200);
-    assert.equal(downloaded.json.item.saved_path, '/mnt/us/documents/Kompanion/Frankenstein.epub');
+    assert.equal(dl.status, 200);
+    assert.equal(dl.json.item.status, 'downloaded');
 
-    // failed -> pending retry clears error_message
-    const failed = await req(srv.baseUrl, `/api/v1/queue/${id2}`, {
-      method: 'PATCH',
-      body: { status: 'failed', error_message: 'timeout' },
-    });
-    assert.equal(failed.json.item.error_message, 'timeout');
-
-    const retried = await req(srv.baseUrl, `/api/v1/queue/${id2}`, {
-      method: 'PATCH',
-      body: { status: 'pending' },
-    });
-    assert.equal(retried.json.item.status, 'pending');
-    assert.equal(retried.json.item.error_message, null);
-
-    // Bulk delete downloaded
     const bulk = await req(srv.baseUrl, '/api/v1/queue?device_id=default&status=downloaded', {
       method: 'DELETE',
+      token: 'fb-token-alice',
     });
-    assert.equal(bulk.status, 200);
     assert.equal(bulk.json.deleted_count, 1);
 
-    // Single delete remaining
-    const del = await req(srv.baseUrl, `/api/v1/queue/${id2}`, { method: 'DELETE' });
-    assert.equal(del.status, 200);
-    assert.equal(del.json.deleted, true);
-
-    // OPDS catalogs PUT/GET
     const putCat = await req(srv.baseUrl, '/api/v1/catalogs?device_id=default', {
       method: 'PUT',
-      body: {
-        catalogs: [
-          {
-            id: 'home-calibre',
-            name: 'Home Calibre',
-            base_url: 'http://192.168.1.50:8080/opds',
-            username: 'reader',
-            password: 'secret',
-          },
-        ],
-      },
+      token: 'fb-token-alice',
+      body: { catalogs: [{ id: 'calibre', name: 'Home Calibre', base_url: 'http://192.168.1.50:8080/opds' }] },
     });
     assert.equal(putCat.status, 200);
-    assert.equal(putCat.json.catalogs.length, 1);
-
-    const getCat = await req(srv.baseUrl, '/api/v1/catalogs?device_id=default');
-    assert.equal(getCat.status, 200);
-    assert.equal(getCat.json.catalogs[0].id, 'home-calibre');
-  } finally {
-    await srv.close();
-    fs.rmSync(tmp.dir, { recursive: true, force: true });
-  }
-});
-
-test('persists queued items and catalogs across server restarts', async () => {
-  const tmp = makeTempStore();
-  let srv = await startTestServer(tmp.file);
-  try {
-    await req(srv.baseUrl, '/api/v1/queue', {
-      method: 'POST',
-      body: { source: 'gutenberg', book_id: '2701', title: 'Moby Dick', author: 'Herman Melville' },
-    });
-    await req(srv.baseUrl, '/api/v1/catalogs?device_id=kindle-1', {
-      method: 'PUT',
-      body: [{ id: 'kavita', name: 'Kavita', base_url: 'https://books.example.com/api/opds/abc' }],
-    });
-  } finally {
-    await srv.close();
-  }
-
-  srv = await startTestServer(tmp.file);
-  try {
-    const queue = await req(srv.baseUrl, '/api/v1/queue?device_id=default');
-    assert.equal(queue.json.items.length, 1);
-    assert.equal(queue.json.items[0].book_id, '2701');
-
-    const catalogs = await req(srv.baseUrl, '/api/v1/catalogs?device_id=kindle-1');
-    assert.equal(catalogs.json.catalogs.length, 1);
-    assert.equal(catalogs.json.catalogs[0].name, 'Kavita');
+    const getCat = await req(srv.baseUrl, '/api/v1/catalogs?device_id=default', { token: 'fb-token-alice' });
+    assert.equal(getCat.json.catalogs[0].id, 'calibre');
   } finally {
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });

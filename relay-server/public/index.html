@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kompanion Cloud — ID-Only Kindle Sync</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">K</span>
+        <div>
+          <h1>Kompanion</h1>
+          <p class="subtitle">ID-only book queue · Kindle downloads directly from source</p>
+        </div>
+      </div>
+      <div id="auth-controls" class="auth-controls">
+        <span id="user-pill" class="user-pill hidden"></span>
+        <button id="sign-in-btn" class="btn btn-primary" type="button">Sign in with Google</button>
+        <button id="sign-out-btn" class="btn btn-ghost hidden" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="banner" class="banner hidden" role="alert"></div>
+
+      <section class="card hero-card">
+        <h2>How it works</h2>
+        <p>
+          Your phone or browser queues only the <strong>book ID</strong> and basic metadata.
+          Your Kindle (running KOReader + <code>kompanion.koplugin</code>) reads your private queue
+          and downloads the EPUB/PDF directly from Project Gutenberg, Standard Ebooks, public-domain
+          Open Library / Internet Archive, or your own OPDS server.
+        </p>
+      </section>
+
+      <section class="card" id="sync-key-card">
+        <div class="card-header">
+          <div>
+            <h2>Device Sync Key</h2>
+            <p class="muted">
+              Paste this key into the <strong>Kompanion Android app</strong> and your Kindle's
+              <strong>KOReader plugin</strong> so they connect automatically—no self-hosting required.
+            </p>
+          </div>
+          <button id="generate-key-btn" class="btn btn-primary" type="button">
+            Generate / Rotate Sync Key
+          </button>
+        </div>
+        <div id="sync-key-output" class="key-output hidden">
+          <div class="key-row">
+            <code id="sync-key-value"></code>
+            <button id="copy-key-btn" class="btn btn-secondary" type="button">Copy Key</button>
+          </div>
+          <label class="label" for="lua-snippet">KOReader config (<code>/mnt/us/koreader/settings/kompanion.lua</code>)</label>
+          <pre id="lua-snippet" class="code-box"></pre>
+          <button id="copy-lua-btn" class="btn btn-secondary" type="button">Copy Lua Snippet</button>
+          <p class="hint">
+            Save this key now—for security, only its SHA-256 hash is stored on the server.
+            Rotating generates a new key and revokes the previous one.
+          </p>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Queue a Book ID</h2>
+        <form id="queue-form" class="form-grid">
+          <div class="field">
+            <label class="label" for="source-select">Source</label>
+            <select id="source-select" required>
+              <option value="gutenberg">Project Gutenberg (numeric ID)</option>
+              <option value="standard_ebooks">Standard Ebooks (author/title slug)</option>
+              <option value="internet_archive">Open Library / Internet Archive</option>
+              <option value="opds">OPDS 1.2 Catalog</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="book-id-input">Book ID</label>
+            <input id="book-id-input" type="text" maxlength="256" placeholder="e.g. 1342" required />
+          </div>
+          <div class="field">
+            <label class="label" for="title-input">Title</label>
+            <input id="title-input" type="text" maxlength="300" placeholder="Pride and Prejudice" required />
+          </div>
+          <div class="field">
+            <label class="label" for="author-input">Author (optional)</label>
+            <input id="author-input" type="text" maxlength="300" placeholder="Jane Austen" />
+          </div>
+          <div class="field">
+            <label class="label" for="format-select">Format</label>
+            <select id="format-select">
+              <option value="epub">EPUB</option>
+              <option value="pdf">PDF</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="device-id-input">Device ID</label>
+            <input id="device-id-input" type="text" maxlength="64" value="default" required />
+          </div>
+          <div class="field opds-only hidden">
+            <label class="label" for="catalog-id-input">OPDS Catalog ID</label>
+            <input id="catalog-id-input" type="text" maxlength="128" placeholder="home-calibre" />
+          </div>
+          <div class="field opds-only hidden">
+            <label class="label" for="acq-path-input">Acquisition Path (optional)</label>
+            <input id="acq-path-input" type="text" maxlength="1024" placeholder="/get/epub/42" />
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Queue Book ID</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Live Kindle Queue</h2>
+          <span id="queue-count" class="badge">0 items</span>
+        </div>
+        <div id="queue-empty" class="empty-state">
+          Sign in with Google to view and manage your private Kindle queue in real time.
+        </div>
+        <div id="queue-list" class="queue-list"></div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

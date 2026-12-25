@@ -1,0 +1,70 @@
+{
+  "entities": {
+    "QueueItem": {
+      "title": "Queue Item",
+      "description": "ID-only book queue record owned by a single Firebase Auth user",
+      "type": "object",
+      "properties": {
+        "queue_id": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "device_id": { "type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+        "source": { "type": "string", "enum": ["gutenberg", "standard_ebooks", "internet_archive", "opds"] },
+        "book_id": { "type": "string", "maxLength": 256 },
+        "title": { "type": "string", "maxLength": 300 },
+        "author": { "type": "string", "maxLength": 300 },
+        "format": { "type": "string", "enum": ["epub", "pdf"] },
+        "cover_url": { "type": "string", "maxLength": 1024 },
+        "catalog_id": { "type": "string", "maxLength": 128 },
+        "acquisition_path": { "type": "string", "maxLength": 1024 },
+        "status": { "type": "string", "enum": ["pending", "downloading", "downloaded", "failed"] },
+        "saved_path": { "type": "string", "maxLength": 1024 },
+        "error_message": { "type": "string", "maxLength": 1024 },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["queue_id", "ownerId", "device_id", "source", "book_id", "title", "author", "format", "cover_url", "catalog_id", "acquisition_path", "status", "saved_path", "error_message", "created_at", "updated_at"]
+    },
+    "OpdsCatalog": {
+      "title": "OPDS Catalog",
+      "description": "User-configured OPDS 1.2 catalog endpoint metadata",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "device_id": { "type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "base_url": { "type": "string", "maxLength": 1024 },
+        "search_url": { "type": "string", "maxLength": 1024 },
+        "username": { "type": "string", "maxLength": 256 },
+        "password": { "type": "string", "maxLength": 256 },
+        "updated_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "device_id", "id", "name", "base_url", "search_url", "username", "password", "updated_at"]
+    },
+    "SyncKey": {
+      "title": "Device Sync Key Hash",
+      "description": "Server-only SHA-256 hash mapping a kmp_ device sync key to its Firebase Auth ownerId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "label": { "type": "string", "maxLength": 64 },
+        "created_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "label", "created_at"]
+    }
+  },
+  "firestore": {
+    "/queue_items/{queueId}": {
+      "schema": "QueueItem",
+      "description": "ID-only book queue entries isolated by ownerId"
+    },
+    "/opds_catalogs/{docId}": {
+      "schema": "OpdsCatalog",
+      "description": "Per-user OPDS 1.2 catalog configurations isolated by ownerId"
+    },
+    "/sync_keys/{keyHash}": {
+      "schema": "SyncKey",
+      "description": "Server-only hashed device sync keys managed via Firebase Admin SDK"
+    }
+  }
+}

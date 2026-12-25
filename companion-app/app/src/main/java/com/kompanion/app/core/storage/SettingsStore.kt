@@ -1,6 +1,7 @@
 package com.kompanion.app.core.storage
 
 import android.content.Context
+import com.kompanion.app.core.model.DEFAULT_RELAY_URL
 import com.kompanion.app.core.model.OpdsCatalogConfig
 import com.kompanion.app.core.model.RelayConfig
 import kotlinx.serialization.encodeToString
@@ -12,7 +13,7 @@ class SettingsStore(context: Context) {
 
     fun loadRelayConfig(): RelayConfig {
         return RelayConfig(
-            relayUrl = prefs.getString("relay_url", "") ?: "",
+            relayUrl = prefs.getString("relay_url", null)?.ifBlank { DEFAULT_RELAY_URL } ?: DEFAULT_RELAY_URL,
             apiToken = prefs.getString("api_token", "") ?: "",
             deviceId = prefs.getString("device_id", "default")?.ifBlank { "default" } ?: "default",
         )

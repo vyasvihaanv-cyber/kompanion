@@ -31,11 +31,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.kompanion.app.core.model.DEFAULT_RELAY_URL
 import com.kompanion.app.ui.KompanionUiState
 
 @Composable
@@ -44,15 +46,20 @@ fun SettingsScreen(
     onSave: (String, String, String) -> Unit,
     onTestConnection: (String, String, String) -> Unit,
 ) {
-    var relayUrl by remember(state.relayConfig.relayUrl) { mutableStateOf(state.relayConfig.relayUrl) }
+    var relayUrl by remember(state.relayConfig.relayUrl) {
+        mutableStateOf(state.relayConfig.relayUrl.ifBlank { DEFAULT_RELAY_URL })
+    }
     var apiToken by remember(state.relayConfig.apiToken) { mutableStateOf(state.relayConfig.apiToken) }
     var deviceId by remember(state.relayConfig.deviceId) { mutableStateOf(state.relayConfig.deviceId) }
     val clipboard = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
+
+    val effectiveUrl = relayUrl.trim().trimEnd('/').ifBlank { DEFAULT_RELAY_URL }
 
     val luaSnippet = """
         -- /mnt/us/koreader/settings/kompanion.lua
         return {
-            ["relay_url"] = "${relayUrl.trim().trimEnd('/')}",
+            ["relay_url"] = "$effectiveUrl",
             ["api_token"] = "${apiToken.trim()}",
             ["device_id"] = "${deviceId.trim().ifBlank { "default" }}",
             ["download_dir"] = "/mnt/us/documents/Kompanion",
@@ -69,30 +76,38 @@ fun SettingsScreen(
     ) {
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Relay Settings",
+            text = "Cloud Sync Settings",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
         )
         Text(
-            text = "Point both this app and the Kompanion KOReader plugin on your Kindle at the same self-hosted relay server.",
+            text = "Pre-connected to Kompanion Cloud—no self-hosting required. Sign in with Google to get your private Sync Key, then paste it here and on your Kindle.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        OutlinedTextField(
-            value = relayUrl,
-            onValueChange = { relayUrl = it },
-            label = { Text("Relay Server URL") },
-            placeholder = { Text("http://192.168.1.20:8787") },
-            singleLine = true,
+        Button(
+            onClick = { uriHandler.openUri(effectiveUrl) },
             modifier = Modifier.fillMaxWidth(),
-        )
+        ) {
+            Text("Sign in with Google & Get Sync Key")
+        }
+
         OutlinedTextField(
             value = apiToken,
             onValueChange = { apiToken = it },
-            label = { Text("API Token") },
+            label = { Text("Sync Key (from Kompanion Web)") },
+            placeholder = { Text("kmp_...") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = relayUrl,
+            onValueChange = { relayUrl = it },
+            label = { Text("Relay Server URL (pre-filled)") },
+            placeholder = { Text(DEFAULT_RELAY_URL) },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -109,13 +124,13 @@ fun SettingsScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Button(
-                onClick = { onSave(relayUrl, apiToken, deviceId) },
+                onClick = { onSave(effectiveUrl, apiToken, deviceId) },
                 modifier = Modifier.weight(1f),
             ) {
                 Text("Save")
             }
             OutlinedButton(
-                onClick = { onTestConnection(relayUrl, apiToken, deviceId) },
+                onClick = { onTestConnection(effectiveUrl, apiToken, deviceId) },
                 enabled = !state.isTestingHealth,
                 modifier = Modifier.weight(1f),
             ) {
