@@ -10,38 +10,36 @@ rules_version = '2';
 //   catalog_id (string, <=128), acquisition_path (string, <=1024),
 //   status (string: pending|downloading|downloaded|failed),
 //   saved_path (string, <=1024), error_message (string, <=1024),
-//   created_at (string, 1..64, immutable), updated_at (string, 1..64)
+//   created_at (ISO-8601 UTC string, <=64, immutable), updated_at (ISO-8601 UTC string, <=64)
 // - Collection opds_catalogs/{docId}:
-//   ownerId (string, <=128, immutable), device_id (string, 1..64),
-//   id (string, 1..128), name (string, 1..128),
-//   base_url (string, 1..1024, http(s)://), search_url (string, <=1024, empty or http(s)://),
-//   username (string, <=256), password (string, <=256), updated_at (string, 1..64)
+//   Server-only collection managed exclusively by Firebase Admin SDK via the relay API.
 // - Collection sync_keys/{keyHash}:
-//   Server-only collection managed exclusively by Firebase Admin SDK.
+//   Server-only SHA-256 hashed device sync keys managed exclusively by Firebase Admin SDK.
+// - Collection pair_codes/{codeHash}:
+//   Server-only short-lived single-use 6-digit pairing code hashes managed exclusively by Firebase Admin SDK.
 //
 // Access Matrix:
-// - queue_items: get/list/delete -> owner only (resource.data.ownerId == request.auth.uid);
-//   create -> signed-in owner with valid schema and status == 'pending';
-//   update -> owner only with valid schema and immutable ownership/identity fields unchanged.
-// - opds_catalogs: get/list/delete -> owner only; create/update -> owner only with valid schema.
-// - sync_keys: denied to all direct clients (server Admin SDK only).
+// - queue_items: get/list/delete -> non-anonymous owner only (resource.data.ownerId == request.auth.uid);
+//   create -> owner only with valid schema, status == 'pending', empty saved_path and error_message;
+//   update -> owner only, restricted strictly to re-queuing 'failed'/'downloaded' items back to 'pending'
+//   (all worker status/saved_path transitions occur server-side via Admin SDK).
+// - opds_catalogs, sync_keys, pair_codes: denied to all direct clients (server Admin SDK only).
 
 service cloud.firestore {
   match /databases/{database}/documents {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
-    function areImmutableFieldsUnchanged(fields) {
-      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    function isValidIsoTimestamp(ts) {
+      return ts is string && ts.size() > 0 && ts.size() <= 64
+        && ts.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$');
     }
 
     function isValidOptionalUrl(url) {
-      return url is string && url.size() <= 1024 && (url == '' || url.matches('^https?://.+'));
-    }
-
-    function isValidRequiredUrl(url) {
-      return url is string && url.size() > 0 && url.size() <= 1024 && url.matches('^https?://.+');
+      return url is string && url.size() <= 1024
+        && (url == '' || url.matches('^https?://[^\\s/]+(/.*)?$'));
     }
 
     function isValidQueueItem(data, queueId) {
@@ -67,32 +65,12 @@ service cloud.firestore {
         && isValidOptionalUrl(data.cover_url)
         && data.catalog_id is string && data.catalog_id.size() <= 128
         && data.acquisition_path is string && data.acquisition_path.size() <= 1024
+        && (data.source == 'opds' || (data.catalog_id == '' && data.acquisition_path == ''))
         && data.status is string && data.status in ['pending', 'downloading', 'downloaded', 'failed']
         && data.saved_path is string && data.saved_path.size() <= 1024
         && data.error_message is string && data.error_message.size() <= 1024
-        && data.created_at is string && data.created_at.size() > 0 && data.created_at.size() <= 64
-        && data.updated_at is string && data.updated_at.size() > 0 && data.updated_at.size() <= 64;
-    }
-
-    function isValidOpdsCatalog(data) {
-      return data.keys().hasAll([
-          'ownerId', 'device_id', 'id', 'name', 'base_url', 'search_url',
-          'username', 'password', 'updated_at'
-        ])
-        && data.keys().hasOnly([
-          'ownerId', 'device_id', 'id', 'name', 'base_url', 'search_url',
-          'username', 'password', 'updated_at'
-        ])
-        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
-        && data.device_id is string && data.device_id.size() > 0 && data.device_id.size() <= 64
-        && data.device_id.matches('^[A-Za-z0-9._-]+$')
-        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
-        && data.name is string && data.name.size() > 0 && data.name.size() <= 128
-        && isValidRequiredUrl(data.base_url)
-        && isValidOptionalUrl(data.search_url)
-        && data.username is string && data.username.size() <= 256
-        && data.password is string && data.password.size() <= 256
-        && data.updated_at is string && data.updated_at.size() > 0 && data.updated_at.size() <= 64;
+        && isValidIsoTimestamp(data.created_at)
+        && isValidIsoTimestamp(data.updated_at);
     }
 
     match /queue_items/{queueId} {
@@ -100,27 +78,27 @@ service cloud.firestore {
       allow create: if isAuthenticated()
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.status == 'pending'
+        && request.resource.data.saved_path == ''
+        && request.resource.data.error_message == ''
         && isValidQueueItem(request.resource.data, queueId);
       allow update: if isAuthenticated()
         && resource.data.ownerId == request.auth.uid
-        && request.resource.data.ownerId == request.auth.uid
-        && areImmutableFieldsUnchanged(['ownerId', 'queue_id', 'source', 'book_id', 'created_at'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'error_message', 'updated_at'])
+        && resource.data.status in ['failed', 'downloaded']
+        && request.resource.data.status == 'pending'
+        && request.resource.data.error_message == ''
         && isValidQueueItem(request.resource.data, queueId);
     }
 
     match /opds_catalogs/{docId} {
-      allow get, list, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
-      allow create: if isAuthenticated()
-        && request.resource.data.ownerId == request.auth.uid
-        && isValidOpdsCatalog(request.resource.data);
-      allow update: if isAuthenticated()
-        && resource.data.ownerId == request.auth.uid
-        && request.resource.data.ownerId == request.auth.uid
-        && areImmutableFieldsUnchanged(['ownerId'])
-        && isValidOpdsCatalog(request.resource.data);
+      allow read, write: if false;
     }
 
     match /sync_keys/{keyHash} {
+      allow read, write: if false;
+    }
+
+    match /pair_codes/{codeHash} {
       allow read, write: if false;
     }
 

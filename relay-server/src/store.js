@@ -25,6 +25,7 @@ const STANDARD_EBOOKS_ID_RE = /^[a-z0-9-]+(\/[a-z0-9-]+)+$/;
 const INTERNET_ARCHIVE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const PAIR_CODE_RE = /^\d{6}$/;
 
 export function hashSyncKey(rawKey) {
   return crypto.createHash('sha256').update(String(rawKey)).digest('hex');
@@ -32,6 +33,23 @@ export function hashSyncKey(rawKey) {
 
 export function generateSyncKey() {
   return `kmp_${crypto.randomBytes(16).toString('hex')}`;
+}
+
+export function generatePairCode() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+export function normalizePairCode(raw) {
+  return String(raw || '').replace(/[\s-]+/g, '').trim();
+}
+
+export function hashPairCode(code) {
+  const normalized = normalizePairCode(code);
+  return crypto.createHash('sha256').update(`pair:${normalized}`).digest('hex');
+}
+
+export function isValidPairCodeFormat(raw) {
+  return PAIR_CODE_RE.test(normalizePairCode(raw));
 }
 
 export function normalizeDeviceId(raw) {
@@ -233,7 +251,7 @@ export class RelayStore {
   constructor(dataFile) {
     this.backend = 'file';
     this.dataFile = path.resolve(dataFile || './data/store.json');
-    this.state = { items: [], catalogsByOwner: {}, syncKeys: {} };
+    this.state = { items: [], catalogsByOwner: {}, syncKeys: {}, pairCodes: {} };
     this._load();
   }
 
@@ -252,11 +270,15 @@ export class RelayStore {
             parsed.syncKeys && typeof parsed.syncKeys === 'object'
               ? parsed.syncKeys
               : {},
+          pairCodes:
+            parsed.pairCodes && typeof parsed.pairCodes === 'object'
+              ? parsed.pairCodes
+              : {},
         };
       }
     } catch (err) {
       console.warn(`[kompanion-relay] Failed to load ${this.dataFile}, starting empty:`, err.message);
-      this.state = { items: [], catalogsByOwner: {}, syncKeys: {} };
+      this.state = { items: [], catalogsByOwner: {}, syncKeys: {}, pairCodes: {} };
     }
   }
 
@@ -386,12 +408,7 @@ export class RelayStore {
     return catalogs;
   }
 
-  async createOrRotateSyncKey(ownerId, label = 'default') {
-    for (const [keyHash, rec] of Object.entries(this.state.syncKeys)) {
-      if (rec.ownerId === ownerId) {
-        delete this.state.syncKeys[keyHash];
-      }
-    }
+  async issueDeviceSyncKey(ownerId, label = 'default') {
     const syncKey = generateSyncKey();
     const createdAt = new Date().toISOString();
     this.state.syncKeys[hashSyncKey(syncKey)] = {
@@ -403,9 +420,90 @@ export class RelayStore {
     return { sync_key: syncKey, created_at: createdAt };
   }
 
+  async createOrRotateSyncKey(ownerId, label = 'default', { rotate = false } = {}) {
+    if (rotate) {
+      for (const [keyHash, rec] of Object.entries(this.state.syncKeys)) {
+        if (rec.ownerId === ownerId) {
+          delete this.state.syncKeys[keyHash];
+        }
+      }
+    }
+    return this.issueDeviceSyncKey(ownerId, label);
+  }
+
+  async revokeAllSyncKeys(ownerId) {
+    let count = 0;
+    for (const [keyHash, rec] of Object.entries(this.state.syncKeys)) {
+      if (rec.ownerId === ownerId) {
+        delete this.state.syncKeys[keyHash];
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      this._persist();
+    }
+    return count;
+  }
+
   async resolveSyncKeyOwner(rawKey) {
     if (typeof rawKey !== 'string' || !rawKey.startsWith('kmp_')) return null;
     const rec = this.state.syncKeys[hashSyncKey(rawKey)];
     return rec ? rec.ownerId : null;
+  }
+
+  async createPairCode(ownerId, deviceId = 'default', ttlSeconds = 600) {
+    const nowMs = Date.now();
+    // Prune expired codes lazily
+    for (const [k, v] of Object.entries(this.state.pairCodes)) {
+      if (nowMs > Date.parse(v.expires_at)) {
+        delete this.state.pairCodes[k];
+      }
+    }
+
+    let code = generatePairCode();
+    let codeHash = hashPairCode(code);
+    for (let i = 0; i < 5 && this.state.pairCodes[codeHash]; i++) {
+      code = generatePairCode();
+      codeHash = hashPairCode(code);
+    }
+
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+    this.state.pairCodes[codeHash] = {
+      ownerId,
+      device_id: deviceId,
+      created_at: createdAt,
+      expires_at: expiresAt,
+    };
+    this._persist();
+    return {
+      code,
+      device_id: deviceId,
+      created_at: createdAt,
+      expires_at: expiresAt,
+      ttl_seconds: ttlSeconds,
+    };
+  }
+
+  async claimPairCode(rawCode, deviceLabel = 'device') {
+    const normalized = normalizePairCode(rawCode);
+    if (!PAIR_CODE_RE.test(normalized)) return null;
+    const codeHash = hashPairCode(normalized);
+    const rec = this.state.pairCodes[codeHash];
+    if (!rec) return null;
+
+    delete this.state.pairCodes[codeHash];
+    this._persist();
+
+    if (Date.now() > Date.parse(rec.expires_at)) {
+      return null;
+    }
+
+    const issued = await this.issueDeviceSyncKey(rec.ownerId, deviceLabel);
+    return {
+      sync_key: issued.sync_key,
+      device_id: rec.device_id || 'default',
+      created_at: issued.created_at,
+    };
   }
 }

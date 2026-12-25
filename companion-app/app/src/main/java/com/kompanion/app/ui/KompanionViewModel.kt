@@ -37,6 +37,8 @@ data class KompanionUiState(
     val relayConfig: RelayConfig = RelayConfig(),
     val healthStatus: String? = null,
     val isTestingHealth: Boolean = false,
+    val activePairCode: String? = null,
+    val isPairing: Boolean = false,
     val snackbarMessage: String? = null,
 )
 
@@ -321,6 +323,76 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         isTestingHealth = false,
                         healthStatus = "Error: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun claimPhonePairCode(relayUrl: String, code: String) {
+        val cleanUrl = relayUrl.trim().trimEnd('/')
+        val cleanCode = code.replace(Regex("[\\s-]+"), "")
+        if (cleanCode.length != 6 || !cleanCode.all { it.isDigit() }) {
+            _state.update { it.copy(snackbarMessage = "Enter a valid 6-digit link code.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isPairing = true) }
+            try {
+                val res = relayClient.claimPairCode(cleanUrl, cleanCode, "android")
+                val cfg = RelayConfig(
+                    relayUrl = cleanUrl,
+                    apiToken = res.syncKey,
+                    deviceId = res.deviceId.ifBlank { "default" },
+                )
+                settingsStore.saveRelayConfig(cfg)
+                _state.update {
+                    it.copy(
+                        relayConfig = cfg,
+                        isPairing = false,
+                        healthStatus = "Phone linked to Kompanion Cloud!",
+                        snackbarMessage = "Phone linked! You can now queue books and link your Kindle.",
+                    )
+                }
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isPairing = false,
+                        snackbarMessage = "Linking failed: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun generateKindlePairCode() {
+        val cfg = _state.value.relayConfig
+        if (cfg.apiToken.isBlank()) {
+            _state.update { it.copy(snackbarMessage = "Link this phone first before generating a Kindle code.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isPairing = true, activePairCode = null) }
+            try {
+                val res = relayClient.requestPairCode(cfg)
+                val formatted = if (res.code.length == 6) {
+                    "${res.code.substring(0, 3)} ${res.code.substring(3)}"
+                } else {
+                    res.code
+                }
+                _state.update {
+                    it.copy(
+                        isPairing = false,
+                        activePairCode = formatted,
+                        snackbarMessage = "6-digit Kindle link code ready (expires in 10 min).",
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isPairing = false,
+                        snackbarMessage = "Could not create Kindle code: ${e.message}",
                     )
                 }
             }

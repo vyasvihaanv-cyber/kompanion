@@ -120,6 +120,8 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
                     state = state,
                     onSave = vm::saveRelayConfig,
                     onTestConnection = vm::testRelayConnection,
+                    onClaimPairCode = vm::claimPhonePairCode,
+                    onGenerateKindleCode = vm::generateKindlePairCode,
                 )
             }
         }

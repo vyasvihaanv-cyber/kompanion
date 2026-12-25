@@ -274,6 +274,12 @@ function Kompanion:addToMainMenu(menu_items)
                 end,
             },
             {
+                text = _("Link Kindle (6-digit code)"),
+                callback = function()
+                    self:linkWithCode()
+                end,
+            },
+            {
                 text = _("View queue"),
                 callback = function()
                     self:openQueueMenu()

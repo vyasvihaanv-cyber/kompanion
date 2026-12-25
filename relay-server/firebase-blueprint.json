@@ -51,6 +51,18 @@
         "created_at": { "type": "string", "maxLength": 64 }
       },
       "required": ["ownerId", "label", "created_at"]
+    },
+    "PairCode": {
+      "title": "6-Digit Device Pair Code Hash",
+      "description": "Server-only short-lived, single-use SHA-256 hash of a 6-digit pairing code",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "device_id": { "type": "string", "maxLength": 64, "pattern": "^[A-Za-z0-9._-]+$" },
+        "created_at": { "type": "string", "maxLength": 64 },
+        "expires_at": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ownerId", "device_id", "created_at", "expires_at"]
     }
   },
   "firestore": {
@@ -65,6 +77,10 @@
     "/sync_keys/{keyHash}": {
       "schema": "SyncKey",
       "description": "Server-only hashed device sync keys managed via Firebase Admin SDK"
+    },
+    "/pair_codes/{codeHash}": {
+      "schema": "PairCode",
+      "description": "Server-only short-lived single-use 6-digit pairing code hashes managed via Firebase Admin SDK"
     }
   }
 }

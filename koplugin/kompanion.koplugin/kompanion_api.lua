@@ -133,4 +133,45 @@ function M.listCatalogs(cfg, http_client)
     return decoded.catalogs or {}, nil
 end
 
+function M.claimPairCode(cfg, code, device_label, http_client)
+    local base = trimTrailingSlash(cfg and cfg.relay_url)
+    if base == "" then
+        return nil, "Relay URL is not configured."
+    end
+    local cleaned = tostring(code or ""):gsub("[%s%-]+", "")
+    if not cleaned:match("^%d%d%d%d%d%d$") then
+        return nil, "Please enter a valid 6-digit code."
+    end
+    local client = getClient(http_client)
+    local res, err = client.request({
+        url = base .. "/api/v1/pair/claim",
+        method = "POST",
+        headers = {
+            ["Accept"] = "application/json",
+            ["Content-Type"] = "application/json",
+        },
+        body = http_mod.jsonEncode({
+            code = cleaned,
+            device_label = device_label or "kindle",
+        }),
+        timeout = 20,
+    })
+    if not res then
+        return nil, err
+    end
+    if res.status ~= 200 then
+        local msg = "Relay returned HTTP " .. tostring(res.status)
+        local okErr, parsedErr = pcall(http_mod.jsonDecode, res.body or "{}")
+        if okErr and type(parsedErr) == "table" and parsedErr.error then
+            msg = tostring(parsedErr.error)
+        end
+        return nil, msg
+    end
+    local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    if not ok or type(decoded) ~= "table" or not decoded.sync_key then
+        return nil, "Invalid pairing response from relay"
+    end
+    return decoded, nil
+end
+
 return M

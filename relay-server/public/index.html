@@ -3,13 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Kompanion Cloud — ID-Only Kindle Sync</title>
+    <meta name="theme-color" content="#1e3a2f" />
+    <meta name="apple-mobile-web-app-title" content="Kompanion" />
+    <title>Kompanion — ID-Only Kindle Sync</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">K</span>
+        <img class="brand-icon" src="/icon.svg" alt="Kompanion" width="40" height="40" />
         <div>
           <h1>Kompanion</h1>
           <p class="subtitle">ID-only book queue · Kindle downloads directly from source</p>
@@ -35,32 +39,53 @@
         </p>
       </section>
 
-      <section class="card" id="sync-key-card">
+      <section class="card" id="pair-code-card">
         <div class="card-header">
           <div>
-            <h2>Device Sync Key</h2>
+            <h2>Link Phone or Kindle (6-Digit Code)</h2>
             <p class="muted">
-              Paste this key into the <strong>Kompanion Android app</strong> and your Kindle's
-              <strong>KOReader plugin</strong> so they connect automatically—no self-hosting required.
+              Generate a one-time 6-digit code and enter it on your Android app or Kindle KOReader.
+              Each linked device gets its own key, so linking your Kindle never logs out your phone.
             </p>
           </div>
-          <button id="generate-key-btn" class="btn btn-primary" type="button">
-            Generate / Rotate Sync Key
+          <button id="get-code-btn" class="btn btn-primary" type="button">
+            Get 6-Digit Link Code
           </button>
         </div>
-        <div id="sync-key-output" class="key-output hidden">
-          <div class="key-row">
-            <code id="sync-key-value"></code>
-            <button id="copy-key-btn" class="btn btn-secondary" type="button">Copy Key</button>
+        <div id="pair-code-output" class="pair-output hidden">
+          <div class="pair-digits-row">
+            <span id="pair-code-value" class="pair-digits">000 000</span>
+            <button id="copy-code-btn" class="btn btn-secondary" type="button">Copy Code</button>
           </div>
-          <label class="label" for="lua-snippet">KOReader config (<code>/mnt/us/koreader/settings/kompanion.lua</code>)</label>
-          <pre id="lua-snippet" class="code-box"></pre>
-          <button id="copy-lua-btn" class="btn btn-secondary" type="button">Copy Lua Snippet</button>
+          <p id="pair-code-expiry" class="hint">Expires in 10:00</p>
           <p class="hint">
-            Save this key now—for security, only its SHA-256 hash is stored on the server.
-            Rotating generates a new key and revokes the previous one.
+            <strong>Android:</strong> Settings → Enter 6-digit code → Link Phone<br />
+            <strong>Kindle KOReader:</strong> Tools → Kompanion → Link Kindle (6-digit code)
           </p>
         </div>
+
+        <details class="advanced-section">
+          <summary>Advanced: Manual Sync Key &amp; Revoke Devices</summary>
+          <div class="advanced-body">
+            <div class="advanced-actions">
+              <button id="generate-key-btn" class="btn btn-secondary" type="button">
+                Generate Manual Sync Key
+              </button>
+              <button id="revoke-keys-btn" class="btn btn-danger" type="button">
+                Revoke All Linked Devices
+              </button>
+            </div>
+            <div id="sync-key-output" class="key-output hidden">
+              <div class="key-row">
+                <code id="sync-key-value"></code>
+                <button id="copy-key-btn" class="btn btn-secondary" type="button">Copy Key</button>
+              </div>
+              <label class="label" for="lua-snippet">KOReader config (<code>/mnt/us/koreader/settings/kompanion.lua</code>)</label>
+              <pre id="lua-snippet" class="code-box"></pre>
+              <button id="copy-lua-btn" class="btn btn-secondary" type="button">Copy Lua Snippet</button>
+            </div>
+          </div>
+        </details>
       </section>
 
       <section class="card">
@@ -96,7 +121,7 @@
           </div>
           <div class="field">
             <label class="label" for="device-id-input">Device ID</label>
-            <input id="device-id-input" type="text" maxlength="64" value="default" required />
+            <input id="device-id-input" type="text" maxlength="64" pattern="[A-Za-z0-9._-]+" value="default" required />
           </div>
           <div class="field opds-only hidden">
             <label class="label" for="catalog-id-input">OPDS Catalog ID</label>

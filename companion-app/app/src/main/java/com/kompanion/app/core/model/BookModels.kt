@@ -104,3 +104,30 @@ data class RelayConfig(
     val apiToken: String = "",
     val deviceId: String = "default",
 )
+
+@Serializable
+data class PairCodeRequest(
+    @SerialName("device_id") val deviceId: String = "default",
+)
+
+@Serializable
+data class PairCodeResponse(
+    val code: String,
+    @SerialName("device_id") val deviceId: String = "default",
+    @SerialName("created_at") val createdAt: String = "",
+    @SerialName("expires_at") val expiresAt: String = "",
+    @SerialName("ttl_seconds") val ttlSeconds: Int = 600,
+)
+
+@Serializable
+data class PairClaimRequest(
+    val code: String,
+    @SerialName("device_label") val deviceLabel: String = "android",
+)
+
+@Serializable
+data class PairClaimResponse(
+    @SerialName("sync_key") val syncKey: String,
+    @SerialName("device_id") val deviceId: String = "default",
+    @SerialName("created_at") val createdAt: String = "",
+)

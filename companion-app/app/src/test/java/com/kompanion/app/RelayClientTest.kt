@@ -60,6 +60,17 @@ class RelayClientTest {
                     lastAuthHeader = req.header("Authorization")
                     200 to """{"deleted":true,"queue_id":"q-1"}"""
                 }
+                path == "/api/v1/pair/code" && req.method == "POST" -> {
+                    lastAuthHeader = req.header("Authorization")
+                    201 to """{"code":"482917","device_id":"kindle-1","created_at":"2026-12-25T00:00:00Z","expires_at":"2026-12-25T00:10:00Z","ttl_seconds":600}"""
+                }
+                path == "/api/v1/pair/claim" && req.method == "POST" -> {
+                    val buf = Buffer()
+                    req.body?.writeTo(buf)
+                    val claimBody = buf.readUtf8()
+                    assertTrue(claimBody.contains("\"code\":\"482917\""))
+                    200 to """{"sync_key":"kmp_newdevice1234","device_id":"kindle-1","created_at":"2026-12-25T00:00:00Z"}"""
+                }
                 path == "/api/v1/catalogs" && (req.method == "PUT" || req.method == "GET") -> {
                     lastAuthHeader = req.header("Authorization")
                     200 to """{"catalogs":[{"id":"calibre","name":"Calibre","base_url":"http://192.168.1.5:8080/opds"}]}"""
@@ -124,6 +135,12 @@ class RelayClientTest {
 
         val loadedCats = client.listCatalogs(config)
         assertEquals("calibre", loadedCats[0].id)
-        assertEquals(8, seenRequests.size)
+
+        val pairCode = client.requestPairCode(config)
+        assertEquals("482917", pairCode.code)
+
+        val claimed = client.claimPairCode(config.relayUrl, "482 917", "android")
+        assertEquals("kmp_newdevice1234", claimed.syncKey)
+        assertEquals(10, seenRequests.size)
     }
 }

@@ -1,28 +1,32 @@
 # Kompanion
 
-**Out-of-the-box, ID-only book queueing from Android to Kindle (KOReader).**
+**Out-of-the-box, ID-only book queueing from Android to Kindle (KOReader) with 6-digit linking.**
 
 Your phone **never** downloads e-book binaries. It only browses legal public-domain and self-hosted catalogs, sends the **book ID + metadata** to **Kompanion Cloud** (hosted on Google Cloud Run + Firestore), and your Kindle (via the `kompanion.koplugin` KOReader plugin) pulls the queue and **downloads the book file directly from the source onto the Kindle**.
 
 ## Live Cloud Portal (Zero Self-Hosting)
 
 - **Cloud URL**: https://kompanion-relay-aqc3hxahnq-as.a.run.app
-- Pre-configured inside both the Android APK (`v1.1.0`) and `kompanion.koplugin`.
+- Pre-configured inside both the Android APK (`v1.2.0`) and `kompanion.koplugin`.
+- Reverse-proxies Firebase Auth handlers (`/__/auth/*`) on Kompanion's own Cloud Run host (no `firebaseapp.com` redirect domain) and ships a PWA `manifest.json` + icon.
 
-### Quick Setup (30 Seconds)
+### Quick 6-Digit Setup
 
-1. Open **https://kompanion-relay-aqc3hxahnq-as.a.run.app** (or tap **Sign in with Google & Get Sync Key** in the Android app's **Settings** tab).
-2. Click **Sign in with Google**, then click **Generate / Rotate Sync Key**.
-3. Copy your `kmp_...` **Sync Key** into:
-   - **Android App**: Settings → Sync Key → Save
-   - **Kindle KOReader**: Tools → Kompanion → Settings → API Token (or copy the generated `kompanion.lua` snippet to `/mnt/us/koreader/settings/kompanion.lua`)
+1. **Link your phone**:
+   - Open the **Kompanion** Android app → **Settings** → tap **1. Sign in with Google on Kompanion**.
+   - Click **Get 6-Digit Link Code** in the browser.
+   - Enter those 6 digits in the Android app and tap **2. Link Phone**.
+2. **Link your Kindle**:
+   - In the **Kompanion** Android app → **Settings** → tap **Generate 6-Digit Code for Kindle** *(or generate one from the web portal)*.
+   - On your Kindle in KOReader: **Tools → Kompanion → Link Kindle (6-digit code)** and enter the 6 digits.
+   - Each device gets its own hashed Sync Key (`kmp_...`), so linking your Kindle never logs out your phone.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Phone["Android Companion App\n(companion-app/)"] -- "POST /api/v1/queue\n(book_id + metadata only)" --> Relay["Kompanion Cloud Relay\n(Cloud Run + Firestore)"]
-    Web["Web Portal\n(Google Sign-In)"] -- "Sync Key + Live Queue" --> Relay
+    Web["Web Portal / PWA\n(Google Sign-In)"] -- "6-Digit Code + Live Queue" --> Relay
     Relay -- "GET /api/v1/queue?status=pending\nPATCH status/saved_path" --> Kindle["Kindle + KOReader\n(koplugin/kompanion.koplugin/)"]
     Kindle -- "Direct EPUB/PDF download\nresolved from book_id" --> Sources["Gutenberg / Standard Ebooks /\nInternet Archive / Your OPDS Server"]
 ```
@@ -41,17 +45,16 @@ flowchart LR
 ## Components
 
 ### 1. Cloud Relay & Web Portal (`relay-server/`)
-- Node.js 22 HTTP server deployed on **Google Cloud Run** (`asia-southeast1`) backed by **Firestore Enterprise** (`kompanion-db`) and **Firebase Auth (Google Sign-In)**.
-- Issues hashed per-user Device Sync Keys (`kmp_...`, SHA-256 stored in server-only `sync_keys`) so KOReader on Kindle needs zero OAuth popups.
-- Local unit tests use an offline `RelayStore` (`cd relay-server && npm test`).
+- Node.js 22 HTTP server on **Google Cloud Run** (`asia-southeast1`) backed by **Firestore Enterprise** (`kompanion-db`) and **Firebase Auth (Google Sign-In)**.
+- Issues short-lived, single-use **6-digit link codes** (`pair_codes` SHA-256 hashed, transactional claim, rate-limited per IP) that exchange for per-device hashed Sync Keys (`sync_keys`).
+- Local unit tests: `cd relay-server && npm test`.
 
 ### 2. KOReader Plugin (`koplugin/kompanion.koplugin/`)
-- Lua 5.1 / LuaJIT compatible plugin pre-pointed at the live Cloud Run URL.
+- Lua 5.1 / LuaJIT compatible plugin pre-pointed at the live Cloud Run URL with built-in **Link Kindle (6-digit code)**.
 - Unzip into `/mnt/us/koreader/plugins/kompanion.koplugin/` on your Kindle and restart KOReader.
 - Run tests: `luajit koplugin/kompanion.koplugin/tests/test_kompanion.lua`.
 
 ### 3. Android Companion App (`companion-app/`)
-- Standalone Kotlin + Jetpack Compose app (`com.kompanion.app`, `v1.1.0`) pre-pointed at the live Cloud Run URL.
-- Tabs: **Browse**, **Queue**, **Catalogs**, **Settings**.
+- Standalone Kotlin + Jetpack Compose app (`com.kompanion.app`, `v1.2.0`) pre-pointed at the live Cloud Run URL with built-in 6-digit phone linking & Kindle code generation.
 - R8-minified, resource-shrunk release APK (~1.5 MB):
   `cd companion-app && ./gradlew testDebugUnitTest assembleRelease`

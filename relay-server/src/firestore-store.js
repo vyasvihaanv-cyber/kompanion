@@ -4,7 +4,14 @@ import path from 'node:path';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
-import { generateSyncKey, hashSyncKey } from './store.js';
+import {
+  generatePairCode,
+  generateSyncKey,
+  hashPairCode,
+  hashSyncKey,
+  isValidPairCodeFormat,
+  normalizePairCode,
+} from './store.js';
 
 function loadFirebaseConfig(configPath) {
   try {
@@ -73,6 +80,7 @@ export class FirestoreStore {
     this.queueCol = this.db.collection('queue_items');
     this.catalogsCol = this.db.collection('opds_catalogs');
     this.syncKeysCol = this.db.collection('sync_keys');
+    this.pairCodesCol = this.db.collection('pair_codes');
   }
 
   async verifyBearer(token) {
@@ -239,20 +247,47 @@ export class FirestoreStore {
     return catalogs;
   }
 
-  async createOrRotateSyncKey(ownerId, label = 'default') {
-    const existing = await this.syncKeysCol.where('ownerId', '==', ownerId).get();
-    const batch = this.db.batch();
-    existing.forEach((doc) => batch.delete(doc.ref));
-
+  async issueDeviceSyncKey(ownerId, label = 'default') {
     const syncKey = generateSyncKey();
     const createdAt = new Date().toISOString();
-    batch.set(this.syncKeysCol.doc(hashSyncKey(syncKey)), {
+    await this.syncKeysCol.doc(hashSyncKey(syncKey)).set({
       ownerId,
       label: String(label || 'default').slice(0, 64),
       created_at: createdAt,
     });
-    await batch.commit();
     return { sync_key: syncKey, created_at: createdAt };
+  }
+
+  async createOrRotateSyncKey(ownerId, label = 'default', { rotate = false } = {}) {
+    if (rotate) {
+      const existing = await this.syncKeysCol.where('ownerId', '==', ownerId).get();
+      const batch = this.db.batch();
+      existing.forEach((doc) => batch.delete(doc.ref));
+      const syncKey = generateSyncKey();
+      const createdAt = new Date().toISOString();
+      batch.set(this.syncKeysCol.doc(hashSyncKey(syncKey)), {
+        ownerId,
+        label: String(label || 'default').slice(0, 64),
+        created_at: createdAt,
+      });
+      await batch.commit();
+      return { sync_key: syncKey, created_at: createdAt };
+    }
+    return this.issueDeviceSyncKey(ownerId, label);
+  }
+
+  async revokeAllSyncKeys(ownerId) {
+    const existing = await this.syncKeysCol.where('ownerId', '==', ownerId).get();
+    const batch = this.db.batch();
+    let count = 0;
+    existing.forEach((doc) => {
+      batch.delete(doc.ref);
+      count += 1;
+    });
+    if (count > 0) {
+      await batch.commit();
+    }
+    return count;
   }
 
   async resolveSyncKeyOwner(rawKey) {
@@ -260,5 +295,67 @@ export class FirestoreStore {
     const snap = await this.syncKeysCol.doc(hashSyncKey(rawKey)).get();
     if (!snap.exists) return null;
     return snap.data().ownerId || null;
+  }
+
+  async createPairCode(ownerId, deviceId = 'default', ttlSeconds = 600) {
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + ttlSeconds * 1000).toISOString();
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = generatePairCode();
+      const ref = this.pairCodesCol.doc(hashPairCode(code));
+      const created = await this.db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists && Date.now() <= Date.parse(snap.data().expires_at || '')) {
+          return false;
+        }
+        tx.set(ref, {
+          ownerId,
+          device_id: deviceId,
+          created_at: createdAt,
+          expires_at: expiresAt,
+        });
+        return true;
+      });
+      if (created) {
+        return {
+          code,
+          device_id: deviceId,
+          created_at: createdAt,
+          expires_at: expiresAt,
+          ttl_seconds: ttlSeconds,
+        };
+      }
+    }
+    throw new Error('Could not allocate a unique pairing code; please try again.');
+  }
+
+  async claimPairCode(rawCode, deviceLabel = 'device') {
+    const normalized = normalizePairCode(rawCode);
+    if (!isValidPairCodeFormat(normalized)) return null;
+
+    const ref = this.pairCodesCol.doc(hashPairCode(normalized));
+    const claimed = await this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return null;
+      const data = snap.data();
+      tx.delete(ref);
+      if (Date.now() > Date.parse(data.expires_at || '')) {
+        return null;
+      }
+      return {
+        ownerId: data.ownerId,
+        device_id: data.device_id || 'default',
+      };
+    });
+
+    if (!claimed || !claimed.ownerId) return null;
+    const issued = await this.issueDeviceSyncKey(claimed.ownerId, deviceLabel);
+    return {
+      sync_key: issued.sync_key,
+      device_id: claimed.device_id,
+      created_at: issued.created_at,
+    };
   }
 }

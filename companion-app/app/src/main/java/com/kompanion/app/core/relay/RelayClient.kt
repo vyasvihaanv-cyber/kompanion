@@ -7,6 +7,10 @@ import com.kompanion.app.core.model.EnqueueRequest
 import com.kompanion.app.core.model.HealthResponse
 import com.kompanion.app.core.model.ItemResponse
 import com.kompanion.app.core.model.OpdsCatalogConfig
+import com.kompanion.app.core.model.PairClaimRequest
+import com.kompanion.app.core.model.PairClaimResponse
+import com.kompanion.app.core.model.PairCodeRequest
+import com.kompanion.app.core.model.PairCodeResponse
 import com.kompanion.app.core.model.QueueItem
 import com.kompanion.app.core.model.QueueResponse
 import com.kompanion.app.core.model.RelayConfig
@@ -151,5 +155,38 @@ class RelayClient(
             .build()
         val body = executeChecked(req)
         json.decodeFromString<CatalogsResponse>(body).catalogs
+    }
+
+    suspend fun requestPairCode(config: RelayConfig): PairCodeResponse =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(
+                PairCodeRequest(deviceId = config.deviceId.trim().ifEmpty { "default" }),
+            )
+            val req = authBuilder("${baseUrl(config)}/api/v1/pair/code", config)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+            val body = executeChecked(req)
+            json.decodeFromString<PairCodeResponse>(body)
+        }
+
+    suspend fun claimPairCode(
+        relayUrl: String,
+        code: String,
+        deviceLabel: String = "android",
+    ): PairClaimResponse = withContext(Dispatchers.IO) {
+        val cleanUrl = relayUrl.trim().trimEnd('/')
+        if (cleanUrl.isEmpty()) {
+            throw IOException("Relay URL is not configured.")
+        }
+        val cleanCode = code.replace(Regex("[\\s-]+"), "")
+        val payload = json.encodeToString(PairClaimRequest(code = cleanCode, deviceLabel = deviceLabel))
+        val req = Request.Builder()
+            .url("$cleanUrl/api/v1/pair/claim")
+            .header("Accept", "application/json")
+            .header("User-Agent", "Kompanion-Android/1.2")
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        val body = executeChecked(req)
+        json.decodeFromString<PairClaimResponse>(body)
     }
 }

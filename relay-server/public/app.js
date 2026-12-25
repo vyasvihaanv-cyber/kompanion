@@ -31,7 +31,13 @@ const bannerEl = document.getElementById('banner');
 const signInBtn = document.getElementById('sign-in-btn');
 const signOutBtn = document.getElementById('sign-out-btn');
 const userPill = document.getElementById('user-pill');
+const getCodeBtn = document.getElementById('get-code-btn');
+const pairCodeOutput = document.getElementById('pair-code-output');
+const pairCodeValue = document.getElementById('pair-code-value');
+const pairCodeExpiry = document.getElementById('pair-code-expiry');
+const copyCodeBtn = document.getElementById('copy-code-btn');
 const generateKeyBtn = document.getElementById('generate-key-btn');
+const revokeKeysBtn = document.getElementById('revoke-keys-btn');
 const syncKeyOutput = document.getElementById('sync-key-output');
 const syncKeyValue = document.getElementById('sync-key-value');
 const luaSnippet = document.getElementById('lua-snippet');
@@ -54,6 +60,8 @@ let auth = null;
 let db = null;
 let unsubQueue = null;
 let latestSyncKey = '';
+let latestPairCode = '';
+let pairTimer = null;
 
 function showBanner(text, isInfo = false, showBrowserLink = false) {
   bannerEl.className = isInfo ? 'banner info' : 'banner';
@@ -72,6 +80,36 @@ function showBanner(text, isInfo = false, showBrowserLink = false) {
 function clearBanner() {
   bannerEl.className = 'banner hidden';
   bannerEl.textContent = '';
+}
+
+function formatPairCode(code) {
+  const clean = String(code || '').replace(/\D/g, '');
+  if (clean.length === 6) {
+    return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  }
+  return clean;
+}
+
+function startPairCountdown(expiresAtIso) {
+  if (pairTimer) {
+    clearInterval(pairTimer);
+    pairTimer = null;
+  }
+  const expiresMs = Date.parse(expiresAtIso);
+  const tick = () => {
+    const remaining = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+    if (remaining <= 0) {
+      pairCodeExpiry.textContent = 'Code expired — click "Get 6-Digit Link Code" for a new one.';
+      clearInterval(pairTimer);
+      pairTimer = null;
+      return;
+    }
+    const mins = Math.floor(remaining / 60);
+    const secs = String(remaining % 60).padStart(2, '0');
+    pairCodeExpiry.textContent = `Expires in ${mins}:${secs} · Single-use code`;
+  };
+  tick();
+  pairTimer = setInterval(tick, 1000);
 }
 
 function handleFirestoreError(error, operationType, path) {
@@ -261,7 +299,49 @@ signInBtn.addEventListener('click', () => {
 signOutBtn.addEventListener('click', async () => {
   if (auth) await signOut(auth);
   latestSyncKey = '';
+  latestPairCode = '';
+  if (pairTimer) {
+    clearInterval(pairTimer);
+    pairTimer = null;
+  }
+  pairCodeOutput.classList.add('hidden');
   syncKeyOutput.classList.add('hidden');
+});
+
+getCodeBtn.addEventListener('click', async () => {
+  try {
+    const user = await ensureSignedIn();
+    if (!user) return;
+    getCodeBtn.disabled = true;
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/v1/pair/code', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ device_id: deviceIdInput.value.trim() || 'default' }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    latestPairCode = data.code;
+    pairCodeValue.textContent = formatPairCode(data.code);
+    pairCodeOutput.classList.remove('hidden');
+    startPairCountdown(data.expires_at);
+    showBanner('6-digit link code ready! Enter it on your Android app or Kindle KOReader.', true);
+  } catch (err) {
+    showBanner(`Could not create link code: ${err.message}`);
+  } finally {
+    getCodeBtn.disabled = false;
+  }
+});
+
+copyCodeBtn.addEventListener('click', async () => {
+  if (!latestPairCode) return;
+  await navigator.clipboard.writeText(latestPairCode);
+  showBanner('6-digit link code copied to clipboard.', true);
 });
 
 generateKeyBtn.addEventListener('click', async () => {
@@ -276,7 +356,7 @@ generateKeyBtn.addEventListener('click', async () => {
         Authorization: `Bearer ${idToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ label: deviceIdInput.value.trim() || 'default' }),
+      body: JSON.stringify({ label: deviceIdInput.value.trim() || 'default', rotate: false }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -286,11 +366,35 @@ generateKeyBtn.addEventListener('click', async () => {
     syncKeyValue.textContent = latestSyncKey;
     updateLuaSnippet(latestSyncKey, deviceIdInput.value.trim() || 'default');
     syncKeyOutput.classList.remove('hidden');
-    showBanner('New Sync Key created! Copy it into your Android app and KOReader settings.', true);
+    showBanner('New manual Sync Key created.', true);
   } catch (err) {
     showBanner(`Could not generate Sync Key: ${err.message}`);
   } finally {
     generateKeyBtn.disabled = false;
+  }
+});
+
+revokeKeysBtn.addEventListener('click', async () => {
+  try {
+    const user = await ensureSignedIn();
+    if (!user) return;
+    revokeKeysBtn.disabled = true;
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/v1/sync-keys', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    latestSyncKey = '';
+    syncKeyOutput.classList.add('hidden');
+    showBanner(`Revoked ${data.revoked_count} linked device key(s). Re-link with a new 6-digit code.`, true);
+  } catch (err) {
+    showBanner(`Could not revoke devices: ${err.message}`);
+  } finally {
+    revokeKeysBtn.disabled = false;
   }
 });
 

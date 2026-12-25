@@ -264,6 +264,45 @@ test("syncPendingQueue downloads items, rejects HTML error pages, and reports st
     os.execute("rm -rf '" .. tmpDir .. "'")
 end)
 
+test("claimPairCode validates 6 digits, strips spaces, and handles relay errors", function()
+    local seenBody = nil
+    local okClient = http_mod.newClient({
+        request_fn = function(req)
+            assertEqual(req.method, "POST")
+            assertTrue(req.url:find("/api/v1/pair/claim", 1, true) ~= nil)
+            seenBody = http_mod.jsonDecode(req.body or "{}")
+            return {
+                status = 200,
+                headers = { ["content-type"] = "application/json" },
+                body = http_mod.jsonEncode({ sync_key = "kmp_linked123456", device_id = "kindle-1" }),
+            }
+        end,
+    })
+    local res, err = api.claimPairCode({ relay_url = "https://relay.example.com" }, "482 917", "kindle", okClient)
+    assertTrue(res ~= nil, err)
+    assertEqual(seenBody.code, "482917")
+    assertEqual(seenBody.device_label, "kindle")
+    assertEqual(res.sync_key, "kmp_linked123456")
+    assertEqual(res.device_id, "kindle-1")
+
+    local badRes, badErr = api.claimPairCode({ relay_url = "https://relay.example.com" }, "12ab", "kindle", okClient)
+    assertTrue(badRes == nil)
+    assertTrue(tostring(badErr):find("6%-digit") ~= nil)
+
+    local errClient = http_mod.newClient({
+        request_fn = function()
+            return {
+                status = 400,
+                headers = { ["content-type"] = "application/json" },
+                body = http_mod.jsonEncode({ error = "Invalid, expired, or already-used pairing code." }),
+            }
+        end,
+    })
+    local expRes, expErr = api.claimPairCode({ relay_url = "https://relay.example.com" }, "111222", "kindle", errClient)
+    assertTrue(expRes == nil)
+    assertTrue(tostring(expErr):find("expired") ~= nil)
+end)
+
 print(string.format("\nKompanion Lua tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
     os.exit(1)

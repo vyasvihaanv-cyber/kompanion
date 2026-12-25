@@ -6,6 +6,7 @@ import {
   RelayStore,
   ALLOWED_STATUSES,
   normalizeDeviceId,
+  isValidPairCodeFormat,
   validateQueueInput,
   validatePatchInput,
   validateCatalogsInput,
@@ -17,6 +18,8 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const FIREBASE_CONFIG_PATH = path.join(ROOT_DIR, 'firebase-applet-config.json');
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB — IDs & metadata only
+const PAIR_RATE_WINDOW_MS = 10 * 60 * 1000;
+const PAIR_MAX_FAILURES = 10;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -25,6 +28,13 @@ const MIME_TYPES = {
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
 };
+
+const SKIP_PROXY_RESPONSE_HEADERS = new Set([
+  'content-encoding',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+]);
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -50,25 +60,7 @@ function sendFile(res, filePath) {
   res.end(content);
 }
 
-function readPublicFirebaseConfig() {
-  try {
-    if (!fs.existsSync(FIREBASE_CONFIG_PATH)) return null;
-    const raw = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
-    return {
-      apiKey: raw.apiKey,
-      authDomain: raw.authDomain,
-      projectId: raw.projectId,
-      storageBucket: raw.storageBucket,
-      messagingSenderId: raw.messagingSenderId,
-      appId: raw.appId,
-      firestoreDatabaseId: raw.firestoreDatabaseId || 'kompanion-db',
-    };
-  } catch {
-    return null;
-  }
-}
-
-function readJsonBody(req) {
+function readRawBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -83,22 +75,100 @@ function readJsonBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(raw));
-      } catch {
-        const err = new Error('Invalid JSON body.');
-        err.statusCode = 400;
-        reject(err);
-      }
-    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+async function readJsonBody(req) {
+  const buf = await readRawBody(req);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const err = new Error('Invalid JSON body.');
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function readPublicFirebaseConfig(req) {
+  try {
+    if (!fs.existsSync(FIREBASE_CONFIG_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
+    const proto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const host = String(req?.headers?.host || '').trim();
+    const isLocalHost = /^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(host);
+    const useCustomAuthDomain = proto === 'https' && host && !isLocalHost;
+
+    return {
+      apiKey: raw.apiKey,
+      authDomain: useCustomAuthDomain ? host : raw.authDomain,
+      projectId: raw.projectId,
+      storageBucket: raw.storageBucket,
+      messagingSenderId: raw.messagingSenderId,
+      appId: raw.appId,
+      firestoreDatabaseId: raw.firestoreDatabaseId || 'kompanion-db',
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readFirebaseHostingHost() {
+  try {
+    if (!fs.existsSync(FIREBASE_CONFIG_PATH)) return null;
+    const raw = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
+    return raw.authDomain || null;
+  } catch {
+    return null;
+  }
+}
+
+async function proxyFirebaseAuth(req, res, hostingHost) {
+  if (!hostingHost) {
+    return sendJson(res, 502, { error: 'Firebase Hosting auth domain not configured.' });
+  }
+  const targetUrl = `https://${hostingHost}${req.url}`;
+  const fwdHeaders = {};
+  for (const name of ['accept', 'accept-language', 'content-type', 'cookie', 'user-agent']) {
+    if (req.headers[name]) {
+      fwdHeaders[name] = req.headers[name];
+    }
+  }
+  const method = (req.method || 'GET').toUpperCase();
+  const body = method === 'GET' || method === 'HEAD' ? undefined : await readRawBody(req);
+
+  const upstream = await fetch(targetUrl, {
+    method,
+    headers: fwdHeaders,
+    body,
+    redirect: 'manual',
+  });
+
+  const outHeaders = {};
+  upstream.headers.forEach((value, key) => {
+    if (SKIP_PROXY_RESPONSE_HEADERS.has(key.toLowerCase())) return;
+    if (key.toLowerCase() === 'set-cookie') return;
+    outHeaders[key] = value;
+  });
+  const setCookies = typeof upstream.headers.getSetCookie === 'function'
+    ? upstream.headers.getSetCookie()
+    : [];
+  if (setCookies.length > 0) {
+    outHeaders['set-cookie'] = setCookies;
+  }
+
+  const respBuf = Buffer.from(await upstream.arrayBuffer());
+  outHeaders['content-length'] = String(respBuf.length);
+  res.writeHead(upstream.status, outHeaders);
+  res.end(respBuf);
+}
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.socket?.remoteAddress || 'unknown';
 }
 
 export function createRelayServer({
@@ -107,6 +177,26 @@ export function createRelayServer({
   dataFile = process.env.DATA_FILE || './data/store.json',
 } = {}) {
   const activeStore = store || new RelayStore(dataFile);
+  const firebaseHostingHost = readFirebaseHostingHost();
+  const pairFailuresByIp = new Map();
+
+  const isRateLimited = (ip) => {
+    const now = Date.now();
+    const rec = pairFailuresByIp.get(ip);
+    if (!rec || now > rec.resetAt) return false;
+    return rec.count >= PAIR_MAX_FAILURES;
+  };
+
+  const recordPairFailure = (ip) => {
+    const now = Date.now();
+    const rec = pairFailuresByIp.get(ip);
+    if (!rec || now > rec.resetAt) {
+      pairFailuresByIp.set(ip, { count: 1, resetAt: now + PAIR_RATE_WINDOW_MS });
+    } else {
+      rec.count += 1;
+    }
+  };
+
   const activeVerifier =
     verifyBearer ||
     (async (token) => {
@@ -130,12 +220,17 @@ export function createRelayServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'kompanion-relay',
-          version: '1.1.0',
+          version: '1.2.0',
           backend: activeStore.backend || 'file',
         });
       }
 
-      // Static web portal routes
+      // Reverse-proxy Firebase Auth handler assets so Google Sign-In stays on Kompanion's host
+      if (pathname.startsWith('/__/auth/') || pathname.startsWith('/__/firebase/')) {
+        return await proxyFirebaseAuth(req, res, firebaseHostingHost);
+      }
+
+      // Static web portal & PWA routes
       if (method === 'GET' && pathname === '/') {
         return sendFile(res, path.join(PUBLIC_DIR, 'index.html'));
       }
@@ -145,14 +240,46 @@ export function createRelayServer({
       if (method === 'GET' && pathname === '/styles.css') {
         return sendFile(res, path.join(PUBLIC_DIR, 'styles.css'));
       }
+      if (method === 'GET' && pathname === '/manifest.json') {
+        return sendFile(res, path.join(PUBLIC_DIR, 'manifest.json'));
+      }
+      if (method === 'GET' && pathname === '/icon.svg') {
+        return sendFile(res, path.join(PUBLIC_DIR, 'icon.svg'));
+      }
       if (method === 'GET' && pathname === '/firebase-config.json') {
-        const cfg = readPublicFirebaseConfig();
+        const cfg = readPublicFirebaseConfig(req);
         if (!cfg) return sendJson(res, 404, { error: 'Firebase config not available.' });
         return sendJson(res, 200, cfg);
       }
 
       if (!pathname.startsWith('/api/v1/')) {
         return sendJson(res, 404, { error: 'Not found.' });
+      }
+
+      // Unauthenticated, rate-limited 6-digit pair code claim
+      if (pathname === '/api/v1/pair/claim') {
+        if (method !== 'POST') {
+          return sendJson(res, 405, { error: 'Method not allowed.' });
+        }
+        const ip = getClientIp(req);
+        if (isRateLimited(ip)) {
+          return sendJson(res, 429, { error: 'Too many failed pairing attempts. Please try again later.' });
+        }
+        const body = await readJsonBody(req);
+        const code = typeof body?.code === 'string' ? body.code : String(body?.code || '');
+        if (!isValidPairCodeFormat(code)) {
+          recordPairFailure(ip);
+          return sendJson(res, 400, { error: 'Pairing code must be 6 digits.' });
+        }
+        const deviceLabel = typeof body?.device_label === 'string' && body.device_label.trim()
+          ? body.device_label.trim().slice(0, 64)
+          : 'device';
+        const claimed = await activeStore.claimPairCode(code, deviceLabel);
+        if (!claimed) {
+          recordPairFailure(ip);
+          return sendJson(res, 400, { error: 'Invalid, expired, or already-used pairing code.' });
+        }
+        return sendJson(res, 200, claimed);
       }
 
       const authHeader = req.headers.authorization || '';
@@ -170,17 +297,36 @@ export function createRelayServer({
 
       const { ownerId, authType } = principal;
 
-      // POST /api/v1/sync-keys (Firebase Auth ID token only)
+      // POST /api/v1/pair/code (Firebase ID token OR linked kmp_ Sync Key)
+      if (pathname === '/api/v1/pair/code') {
+        if (method !== 'POST') {
+          return sendJson(res, 405, { error: 'Method not allowed.' });
+        }
+        const body = await readJsonBody(req);
+        const deviceRes = normalizeDeviceId(body?.device_id);
+        if (deviceRes.error) return sendJson(res, 400, { error: deviceRes.error });
+
+        const created = await activeStore.createPairCode(ownerId, deviceRes.value, 600);
+        return sendJson(res, 201, created);
+      }
+
+      // /api/v1/sync-keys (Firebase Auth ID token only)
       if (pathname === '/api/v1/sync-keys') {
+        if (authType !== 'firebase_id_token') {
+          return sendJson(res, 403, {
+            error: 'Managing Sync Keys directly requires a Google Sign-In session.',
+          });
+        }
         if (method === 'POST') {
-          if (authType !== 'firebase_id_token') {
-            return sendJson(res, 403, {
-              error: 'Generating or rotating a Sync Key requires a Google Sign-In session.',
-            });
-          }
           const body = await readJsonBody(req);
-          const issued = await activeStore.createOrRotateSyncKey(ownerId, body?.label || 'default');
+          const issued = await activeStore.createOrRotateSyncKey(ownerId, body?.label || 'default', {
+            rotate: Boolean(body?.rotate),
+          });
           return sendJson(res, 201, issued);
+        }
+        if (method === 'DELETE') {
+          const revokedCount = await activeStore.revokeAllSyncKeys(ownerId);
+          return sendJson(res, 200, { revoked_count: revokedCount });
         }
         return sendJson(res, 405, { error: 'Method not allowed.' });
       }

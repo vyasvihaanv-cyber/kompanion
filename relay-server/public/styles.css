@@ -41,17 +41,9 @@ body {
   gap: 12px;
 }
 
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
+.brand-icon {
   border-radius: 10px;
-  background: var(--primary);
-  color: var(--primary-text);
-  font-weight: 700;
-  font-size: 20px;
+  flex-shrink: 0;
 }
 
 h1 {
@@ -178,6 +170,58 @@ h2 {
   cursor: not-allowed;
 }
 
+.pair-output {
+  margin-top: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--primary-soft);
+  border: 1px solid #b7cfc2;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pair-digits-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.pair-digits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 36px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--primary);
+}
+
+.advanced-section {
+  margin-top: 16px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.advanced-section summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.advanced-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.advanced-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -212,7 +256,6 @@ input, select {
 }
 
 .key-output {
-  margin-top: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
