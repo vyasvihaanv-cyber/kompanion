@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (e.g. v1.2.0)'
+        required: true
+        default: 'v1.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Using release tag: ${TAG}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test relay server
+        working-directory: relay-server
+        run: npm test
+
+      - name: Install LuaJIT and test KOReader plugin
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq luajit
+          luajit kompanion.koplugin/tests/test_kompanion.lua
+
+      - name: Build and test Android release APK
+        working-directory: companion-app
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease \
+            -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease \
+            --no-daemon
+
+      - name: Package release assets
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          cp companion-app/app/build/outputs/apk/release/app-release.apk "kompanion-${TAG}.apk"
+          python3 - <<'EOF'
+          import zipfile
+          from pathlib import Path
+          src = Path("kompanion.koplugin")
+          out = Path("kompanion.koplugin.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for f in sorted(src.iterdir()):
+                  if f.is_file() and f.suffix == ".lua":
+                      zf.write(f, f"{src.name}/{f.name}")
+          EOF
+          unzip -l kompanion.koplugin.zip
+          ls -lh "kompanion-${TAG}.apk" kompanion.koplugin.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          NOTES=$(cat <<EOF
+          Kompanion ${TAG} — out-of-the-box, ID-only book queueing from Android to Kindle (KOReader) with 6-digit device linking.
+
+          ### Assets
+          - **kompanion-${TAG}.apk**: Standalone Android companion app (R8-minified, pre-pointed at Kompanion Cloud).
+          - **kompanion.koplugin.zip**: KOReader plugin archive (also installable directly via **Storefront**).
+
+          ### Install on Kindle via Storefront
+          1. Open KOReader → **Tools → Storefront**.
+          2. Add / search repository: \`vyasvihaanv-cyber/kompanion\`
+          3. Tap **Install** and restart KOReader.
+          4. Open **Tools → Kompanion → Link Kindle (6-digit code)** and enter the 6-digit code from the Android app or [Kompanion Cloud](https://kompanion-relay-aqc3hxahnq-as.a.run.app).
+          EOF
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "kompanion-${TAG}.apk" kompanion.koplugin.zip --clobber
+          else
+            gh release create "${TAG}" "kompanion-${TAG}.apk" kompanion.koplugin.zip \
+              --title "Kompanion ${TAG}" \
+              --notes "${NOTES}"
+          fi
