@@ -1,0 +1,337 @@
+package com.bookdrop.companion.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.bookdrop.companion.core.catalog.GutenbergClient
+import com.bookdrop.companion.core.catalog.InternetArchiveClient
+import com.bookdrop.companion.core.catalog.OpdsClient
+import com.bookdrop.companion.core.catalog.StandardEbooksClient
+import com.bookdrop.companion.core.model.BookSearchResult
+import com.bookdrop.companion.core.model.BookSource
+import com.bookdrop.companion.core.model.OpdsCatalogConfig
+import com.bookdrop.companion.core.model.QueueItem
+import com.bookdrop.companion.core.model.RelayConfig
+import com.bookdrop.companion.core.relay.RelayClient
+import com.bookdrop.companion.core.storage.SettingsStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+data class BookDropUiState(
+    val selectedSource: BookSource = BookSource.GUTENBERG,
+    val searchQuery: String = "",
+    val searchResults: List<BookSearchResult> = emptyList(),
+    val isSearching: Boolean = false,
+    val searchError: String? = null,
+    val selectedCatalogId: String? = null,
+    val queueItems: List<QueueItem> = emptyList(),
+    val isLoadingQueue: Boolean = false,
+    val queueFilter: String = "all",
+    val queueError: String? = null,
+    val catalogs: List<OpdsCatalogConfig> = emptyList(),
+    val isSyncingCatalogs: Boolean = false,
+    val relayConfig: RelayConfig = RelayConfig(),
+    val healthStatus: String? = null,
+    val isTestingHealth: Boolean = false,
+    val snackbarMessage: String? = null,
+)
+
+class BookDropViewModel(application: Application) : AndroidViewModel(application) {
+    private val settingsStore = SettingsStore(application)
+    private val gutenbergClient = GutenbergClient()
+    private val standardEbooksClient = StandardEbooksClient()
+    private val internetArchiveClient = InternetArchiveClient()
+    private val opdsClient = OpdsClient()
+    private val relayClient = RelayClient()
+
+    private val _state = MutableStateFlow(BookDropUiState())
+    val state: StateFlow<BookDropUiState> = _state.asStateFlow()
+
+    init {
+        val cfg = settingsStore.loadRelayConfig()
+        val cats = settingsStore.loadCatalogs()
+        _state.update {
+            it.copy(
+                relayConfig = cfg,
+                catalogs = cats,
+                selectedCatalogId = cats.firstOrNull()?.id,
+            )
+        }
+        if (cfg.relayUrl.isNotBlank()) {
+            refreshQueue()
+        }
+        runSearch("")
+    }
+
+    fun clearSnackbar() {
+        _state.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun selectSource(source: BookSource) {
+        _state.update { it.copy(selectedSource = source, searchError = null) }
+        runSearch(_state.value.searchQuery)
+    }
+
+    fun selectOpdsCatalog(catalogId: String) {
+        _state.update { it.copy(selectedCatalogId = catalogId, searchError = null) }
+        if (_state.value.selectedSource == BookSource.OPDS) {
+            runSearch(_state.value.searchQuery)
+        }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _state.update { it.copy(searchQuery = query) }
+    }
+
+    fun runSearch(query: String = _state.value.searchQuery) {
+        val current = _state.value
+        viewModelScope.launch {
+            _state.update { it.copy(isSearching = true, searchError = null) }
+            try {
+                val results = when (current.selectedSource) {
+                    BookSource.GUTENBERG -> gutenbergClient.search(query)
+                    BookSource.STANDARD_EBOOKS -> standardEbooksClient.search(query)
+                    BookSource.INTERNET_ARCHIVE -> internetArchiveClient.search(query)
+                    BookSource.OPDS -> {
+                        val cat = current.catalogs.firstOrNull { it.id == current.selectedCatalogId }
+                            ?: current.catalogs.firstOrNull()
+                            ?: throw IllegalStateException("Add an OPDS catalog in the Catalogs tab first.")
+                        opdsClient.browseOrSearch(cat, query)
+                    }
+                }
+                _state.update { it.copy(searchResults = results, isSearching = false) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isSearching = false,
+                        searchResults = emptyList(),
+                        searchError = e.message ?: "Search failed.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun queueBook(book: BookSearchResult, format: String = "epub") {
+        val cfg = _state.value.relayConfig
+        if (cfg.relayUrl.isBlank()) {
+            _state.update { it.copy(snackbarMessage = "Set your Relay URL in Settings first.") }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val resp = relayClient.enqueueBook(cfg, book, format)
+                val msg = if (resp.deduplicated) {
+                    "Already queued: ${book.title}"
+                } else {
+                    "Queued ID (${book.bookId}) for Kindle: ${book.title}"
+                }
+                _state.update { it.copy(snackbarMessage = msg) }
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(snackbarMessage = "Failed to queue book ID: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun queueManualId(
+        source: BookSource,
+        bookId: String,
+        title: String,
+        author: String,
+        format: String,
+        catalogId: String?,
+        acquisitionPath: String?,
+    ) {
+        val book = BookSearchResult(
+            source = source,
+            bookId = bookId.trim(),
+            title = title.trim().ifEmpty { "Book ${bookId.trim()}" },
+            author = author.trim(),
+            availableFormats = listOf(format),
+            catalogId = catalogId?.trim()?.ifEmpty { null },
+            acquisitionPath = acquisitionPath?.trim()?.ifEmpty { null },
+        )
+        queueBook(book, format)
+    }
+
+    fun setQueueFilter(filter: String) {
+        _state.update { it.copy(queueFilter = filter) }
+    }
+
+    fun refreshQueue() {
+        val cfg = _state.value.relayConfig
+        if (cfg.relayUrl.isBlank()) {
+            _state.update { it.copy(queueError = "Configure your Relay URL in Settings.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isLoadingQueue = true, queueError = null) }
+            try {
+                val items = relayClient.listQueue(cfg)
+                _state.update { it.copy(queueItems = items, isLoadingQueue = false) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isLoadingQueue = false,
+                        queueError = e.message ?: "Failed to load queue.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun retryQueueItem(queueId: String) {
+        val cfg = _state.value.relayConfig
+        viewModelScope.launch {
+            try {
+                relayClient.retryItem(cfg, queueId)
+                _state.update { it.copy(snackbarMessage = "Re-queued for Kindle download.") }
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbarMessage = "Retry failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun deleteQueueItem(queueId: String) {
+        val cfg = _state.value.relayConfig
+        viewModelScope.launch {
+            try {
+                relayClient.deleteItem(cfg, queueId)
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbarMessage = "Delete failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun clearDownloadedItems() {
+        val cfg = _state.value.relayConfig
+        viewModelScope.launch {
+            try {
+                val count = relayClient.clearCompleted(cfg)
+                _state.update { it.copy(snackbarMessage = "Cleared $count downloaded item(s).") }
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update { it.copy(snackbarMessage = "Clear failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun saveCatalog(existingId: String?, name: String, baseUrl: String, searchUrl: String, username: String, password: String) {
+        val id = existingId ?: name.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty {
+            "opds-${UUID.randomUUID().toString().take(8)}"
+        }
+        val entry = OpdsCatalogConfig(
+            id = id,
+            name = name.trim(),
+            baseUrl = baseUrl.trim(),
+            searchUrl = searchUrl.trim().ifEmpty { null },
+            username = username.trim().ifEmpty { null },
+            password = password.ifEmpty { null },
+        )
+        val updated = _state.value.catalogs.filterNot { it.id == id } + entry
+        settingsStore.saveCatalogs(updated)
+        _state.update {
+            it.copy(
+                catalogs = updated,
+                selectedCatalogId = it.selectedCatalogId ?: entry.id,
+                snackbarMessage = "Saved catalog \"${entry.name}\". Sync to Relay so KOReader can use it.",
+            )
+        }
+    }
+
+    fun deleteCatalog(id: String) {
+        val updated = _state.value.catalogs.filterNot { it.id == id }
+        settingsStore.saveCatalogs(updated)
+        _state.update {
+            it.copy(
+                catalogs = updated,
+                selectedCatalogId = if (it.selectedCatalogId == id) updated.firstOrNull()?.id else it.selectedCatalogId,
+                snackbarMessage = "Catalog removed.",
+            )
+        }
+    }
+
+    fun syncCatalogsToRelay() {
+        val cfg = _state.value.relayConfig
+        if (cfg.relayUrl.isBlank()) {
+            _state.update { it.copy(snackbarMessage = "Configure your Relay URL in Settings first.") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isSyncingCatalogs = true) }
+            try {
+                val saved = relayClient.saveCatalogs(cfg, _state.value.catalogs)
+                _state.update {
+                    it.copy(
+                        isSyncingCatalogs = false,
+                        snackbarMessage = "Synced ${saved.size} OPDS catalog(s) to relay.",
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isSyncingCatalogs = false,
+                        snackbarMessage = "Catalog sync failed: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveRelayConfig(relayUrl: String, apiToken: String, deviceId: String) {
+        val cfg = RelayConfig(
+            relayUrl = relayUrl.trim().trimEnd('/'),
+            apiToken = apiToken.trim(),
+            deviceId = deviceId.trim().ifBlank { "default" },
+        )
+        settingsStore.saveRelayConfig(cfg)
+        _state.update { it.copy(relayConfig = cfg, snackbarMessage = "Relay settings saved.") }
+    }
+
+    fun testRelayConnection(relayUrl: String, apiToken: String, deviceId: String) {
+        val cfg = RelayConfig(
+            relayUrl = relayUrl.trim().trimEnd('/'),
+            apiToken = apiToken.trim(),
+            deviceId = deviceId.trim().ifBlank { "default" },
+        )
+        settingsStore.saveRelayConfig(cfg)
+        _state.update { it.copy(relayConfig = cfg, isTestingHealth = true, healthStatus = null) }
+        viewModelScope.launch {
+            try {
+                val health = relayClient.checkHealth(cfg)
+                val queue = relayClient.listQueue(cfg, "pending")
+                _state.update {
+                    it.copy(
+                        isTestingHealth = false,
+                        healthStatus = "Connected to ${health.service} v${health.version} (${queue.size} pending)",
+                    )
+                }
+                refreshQueue()
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isTestingHealth = false,
+                        healthStatus = "Error: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun isAlreadyQueued(source: BookSource, bookId: String): Boolean {
+        return _state.value.queueItems.any {
+            it.source == source.wireValue &&
+                it.bookId == bookId &&
+                (it.status == "pending" || it.status == "downloading" || it.status == "downloaded")
+        }
+    }
+}

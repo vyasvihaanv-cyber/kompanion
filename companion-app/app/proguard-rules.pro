@@ -1,0 +1,1 @@
+# BookDrop ProGuard rules

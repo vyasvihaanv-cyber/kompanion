@@ -1,0 +1,13 @@
+services:
+  bookdrop-relay:
+    build: .
+    container_name: bookdrop-relay
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      PORT: "8787"
+      API_TOKEN: "${BOOKDROP_API_TOKEN:-changeme-bookdrop-token}"
+      DATA_FILE: "/data/store.json"
+    volumes:
+      - ./data:/data

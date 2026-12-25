@@ -1,0 +1,14 @@
+{
+  "name": "bookdrop-relay",
+  "version": "1.0.0",
+  "description": "Self-hosted ID-only book queue relay server for BookDrop (Android companion + KOReader plugin)",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
