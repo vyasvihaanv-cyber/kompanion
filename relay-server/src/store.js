@@ -242,7 +242,7 @@ export class RelayStore {
         };
       }
     } catch (err) {
-      console.warn(`[bookdrop-relay] Failed to load ${this.dataFile}, starting empty:`, err.message);
+      console.warn(`[kompanion-relay] Failed to load ${this.dataFile}, starting empty:`, err.message);
       this.state = { items: [], catalogsByDevice: {} };
     }
   }

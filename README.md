@@ -1,15 +1,15 @@
-# BookDrop
+# Kompanion
 
 **ID-only book queueing from Android to Kindle (KOReader).**
 
-Your phone **never** downloads e-book binaries. It only browses legal public-domain and self-hosted catalogs, sends the **book ID + metadata** to your self-hosted relay server, and your Kindle (via the `bookdrop.koplugin` KOReader plugin) pulls the queue and **downloads the book file directly from the source onto the Kindle**.
+Your phone **never** downloads e-book binaries. It only browses legal public-domain and self-hosted catalogs, sends the **book ID + metadata** to your self-hosted relay server, and your Kindle (via the `kompanion.koplugin` KOReader plugin) pulls the queue and **downloads the book file directly from the source onto the Kindle**.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Phone["Android Companion App\n(companion-app/)"] -- "POST /api/v1/queue\n(book_id + metadata only)" --> Relay["Self-Hosted Relay Server\n(relay-server/)"]
-    Relay -- "GET /api/v1/queue?status=pending\nPATCH status/saved_path" --> Kindle["Kindle + KOReader\n(koplugin/bookdrop.koplugin/)"]
+    Relay -- "GET /api/v1/queue?status=pending\nPATCH status/saved_path" --> Kindle["Kindle + KOReader\n(koplugin/kompanion.koplugin/)"]
     Kindle -- "Direct EPUB/PDF download\nresolved from book_id" --> Sources["Gutenberg / Standard Ebooks /\nInternet Archive / Your OPDS Server"]
 ```
 
@@ -39,12 +39,12 @@ API_TOKEN="your-strong-secret-token" PORT=8787 DATA_FILE=./data/store.json npm s
 
 ```bash
 cd relay-server
-BOOKDROP_API_TOKEN="your-strong-secret-token" docker compose up -d --build
+KOMPANION_API_TOKEN="your-strong-secret-token" docker compose up -d --build
 ```
 
 ### Endpoints
 
-- `GET /health` — unauthenticated health check (`{ ok: true, service: "bookdrop-relay", version: "1.0.0" }`).
+- `GET /health` — unauthenticated health check (`{ ok: true, service: "kompanion-relay", version: "1.0.0" }`).
 - All `/api/v1/*` routes require `Authorization: Bearer <API_TOKEN>`:
   - `GET /api/v1/queue?device_id=default&status=pending`
   - `POST /api/v1/queue` — rejects binary/content upload fields (`file`, `content`, `data`, `base64`, etc.).
@@ -63,23 +63,23 @@ npm test
 
 ---
 
-## 2. KOReader Plugin (`koplugin/bookdrop.koplugin/`)
+## 2. KOReader Plugin (`koplugin/kompanion.koplugin/`)
 
 Lua 5.1 / LuaJIT compatible plugin for KOReader.
 
 ### Install on Kindle
 
-1. Copy the entire `koplugin/bookdrop.koplugin/` folder to your Kindle at:
-   `/mnt/us/koreader/plugins/bookdrop.koplugin/`
+1. Copy the entire `koplugin/kompanion.koplugin/` folder to your Kindle at:
+   `/mnt/us/koreader/plugins/kompanion.koplugin/`
 2. Restart KOReader.
-3. Open **Tools → BookDrop → Settings** and configure:
+3. Open **Tools → Kompanion → Settings** and configure:
    - **Relay URL** (e.g. `http://192.168.1.20:8787` or your HTTPS tunnel/domain)
    - **API Token** (must match `API_TOKEN` on the relay)
    - **Device ID** (must match the Android app, default `default`)
-   - **Download folder** (defaults to `/mnt/us/documents/BookDrop` on Kindle)
+   - **Download folder** (defaults to `/mnt/us/documents/Kompanion` on Kindle)
    - **Auto-sync on Wi-Fi** (optional toggle)
 
-Or copy the generated `bookdrop.lua` snippet from the Android app's **Settings** tab to `/mnt/us/koreader/settings/bookdrop.lua`.
+Or copy the generated `kompanion.lua` snippet from the Android app's **Settings** tab to `/mnt/us/koreader/settings/kompanion.lua`.
 
 ### Usage in KOReader
 
@@ -89,19 +89,19 @@ Or copy the generated `bookdrop.lua` snippet from the Android app's **Settings**
 ### Tests
 
 ```bash
-luajit koplugin/bookdrop.koplugin/tests/test_bookdrop.lua
+luajit koplugin/kompanion.koplugin/tests/test_kompanion.lua
 ```
 
 ---
 
 ## 3. Standalone Android Companion App (`companion-app/`)
 
-Standalone Kotlin + Jetpack Compose app (`com.bookdrop.companion`) with four tabs:
+Standalone Kotlin + Jetpack Compose app (`com.kompanion.app`) with four tabs:
 
 - **Browse**: search Project Gutenberg, Standard Ebooks, Open Library (public-domain only), and your configured OPDS catalogs. Includes **Add ID** to queue a book ID directly without searching.
 - **Queue**: filter by status (`All`, `Pending`, `Downloading`, `Downloaded`, `Failed`), view Kindle `saved_path` or error details, re-queue, delete, or clear downloaded items.
 - **Catalogs**: add/edit/delete custom OPDS 1.2 servers (Calibre Content Server, Kavita, Komga) with optional Basic Auth, then tap **Sync to Relay** so KOReader can resolve OPDS IDs directly.
-- **Settings**: configure Relay URL, API Token, and Device ID, run **Test Connection**, and copy the generated `bookdrop.lua` snippet for KOReader.
+- **Settings**: configure Relay URL, API Token, and Device ID, run **Test Connection**, and copy the generated `kompanion.lua` snippet for KOReader.
 
 ### Build & Test
 

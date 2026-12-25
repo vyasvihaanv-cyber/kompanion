@@ -10,7 +10,7 @@ import {
   validateCatalogsInput,
 } from './store.js';
 
-const DEFAULT_TOKEN = 'changeme-bookdrop-token';
+const DEFAULT_TOKEN = 'changeme-kompanion-token';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB — IDs & metadata only
 
 function sendJson(res, statusCode, payload) {
@@ -42,7 +42,7 @@ function readJsonBody(req) {
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        const err = new Error('Request body exceeds 1 MiB limit (BookDrop queues IDs only, not files).');
+        const err = new Error('Request body exceeds 1 MiB limit (Kompanion queues IDs only, not files).');
         err.statusCode = 413;
         reject(err);
         req.destroy();
@@ -83,7 +83,7 @@ export function createRelayServer({
       if (method === 'GET' && pathname === '/health') {
         return sendJson(res, 200, {
           ok: true,
-          service: 'bookdrop-relay',
+          service: 'kompanion-relay',
           version: '1.0.0',
         });
       }
@@ -199,7 +199,7 @@ export function createRelayServer({
     } catch (err) {
       const code = err?.statusCode || 500;
       if (code >= 500) {
-        console.error('[bookdrop-relay] Internal error:', err);
+        console.error('[kompanion-relay] Internal error:', err);
       }
       return sendJson(res, code, { error: err?.message || 'Internal server error.' });
     }
@@ -219,12 +219,12 @@ if (isDirectRun) {
 
   if (apiToken === DEFAULT_TOKEN) {
     console.warn(
-      '[bookdrop-relay] WARNING: Using default API_TOKEN ("changeme-bookdrop-token"). Set API_TOKEN in production!'
+      '[kompanion-relay] WARNING: Using default API_TOKEN ("changeme-kompanion-token"). Set API_TOKEN in production!'
     );
   }
 
   const server = createRelayServer({ apiToken, dataFile });
   server.listen(port, host, () => {
-    console.log(`[bookdrop-relay] Listening on http://${host}:${port} (data: ${dataFile})`);
+    console.log(`[kompanion-relay] Listening on http://${host}:${port} (data: ${dataFile})`);
   });
 }

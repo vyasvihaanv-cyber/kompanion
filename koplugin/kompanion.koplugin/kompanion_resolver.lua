@@ -1,0 +1,503 @@
+-- Kompanion ID-to-download-URL resolver and downloader (Lua 5.1 / LuaJIT compatible).
+-- Supports ONLY: gutenberg, standard_ebooks, internet_archive, and generic OPDS 1.2 catalogs.
+
+local http_mod = require("kompanion_http")
+
+local M = {}
+
+local function hasDotDot(str)
+    if not str then return false end
+    local decoded = str:gsub("%%(%x%x)", function(h)
+        return string.char(tonumber(h, 16))
+    end)
+    for seg in (decoded .. "/"):gmatch("([^/\\]*)[/\\]") do
+        if seg == ".." then
+            return true
+        end
+    end
+    return false
+end
+
+function M.validateBookId(source, book_id)
+    if type(source) ~= "string" or type(book_id) ~= "string" then
+        return false, "Source and book_id must be strings"
+    end
+    if book_id == "" or #book_id > 256 then
+        return false, "book_id must be non-empty and <= 256 chars"
+    end
+    if book_id:find("[%c]") or hasDotDot(book_id) then
+        return false, "book_id contains control characters or path traversal"
+    end
+
+    if source == "gutenberg" then
+        if not book_id:match("^%d+$") then
+            return false, "Gutenberg book_id must be numeric"
+        end
+        return true
+    elseif source == "standard_ebooks" then
+        if not book_id:match("^[a-z0-9-]+/[a-z0-9-]+") or not book_id:match("^[a-z0-9/-]+$") then
+            return false, "Standard Ebooks book_id must be a slug like author/title"
+        end
+        if book_id:sub(1, 1) == "/" or book_id:sub(-1) == "/" or book_id:find("//", 1, true) then
+            return false, "Invalid Standard Ebooks slug"
+        end
+        return true
+    elseif source == "internet_archive" then
+        if not book_id:match("^[A-Za-z0-9._-]+$") then
+            return false, "Internet Archive book_id contains invalid characters"
+        end
+        return true
+    elseif source == "opds" then
+        return true
+    else
+        return false, "Unsupported source: " .. tostring(source)
+    end
+end
+
+function M.sanitizeFilename(author, title, book_id, ext)
+    local function clean(s)
+        s = tostring(s or "")
+        s = s:gsub('[\\/:%*%?"<>|%c]', " ")
+        s = s:gsub("%s+", " ")
+        s = s:gsub("^%s+", ""):gsub("%s+$", "")
+        return s
+    end
+
+    local cleanAuthor = clean(author)
+    local cleanTitle = clean(title)
+    local cleanId = clean(book_id):gsub("[^A-Za-z0-9._-]", "_")
+    local cleanExt = clean(ext or "epub"):lower()
+    if cleanExt ~= "pdf" and cleanExt ~= "epub" then
+        cleanExt = "epub"
+    end
+
+    if cleanTitle == "" then cleanTitle = "book" end
+    if #cleanId > 32 then cleanId = cleanId:sub(1, 32) end
+
+    local stem
+    if cleanAuthor ~= "" then
+        stem = cleanAuthor .. " - " .. cleanTitle
+    else
+        stem = cleanTitle
+    end
+
+    local suffix = cleanId ~= "" and (" [" .. cleanId .. "]") or ""
+    local maxStemLen = 140 - #suffix - #cleanExt - 1
+    if #stem > maxStemLen then
+        stem = stem:sub(1, maxStemLen):gsub("%s+$", "")
+    end
+
+    return stem .. suffix .. "." .. cleanExt
+end
+
+local function findCatalog(catalogs, catalog_id)
+    if type(catalogs) ~= "table" or not catalog_id then
+        return nil
+    end
+    for _, cat in ipairs(catalogs) do
+        if cat.id == catalog_id then
+            return cat
+        end
+    end
+    return nil
+end
+
+local function pickBestIaFile(files, preferredFormat)
+    local formatPref = (preferredFormat or "epub"):lower()
+    local bestEpub, bestEpubScore = nil, -1
+    local bestPdf, bestPdfScore = nil, -1
+
+    for _, entry in ipairs(files or {}) do
+        local name = entry.name
+        if type(name) == "string" and name ~= "" and not hasDotDot(name) then
+            local lower = name:lower()
+            local fmt = tostring(entry.format or ""):lower()
+            local isEncrypted = lower:find("encrypted", 1, true) ~= nil
+            local isSample = lower:find("_sample", 1, true) ~= nil
+
+            if not isEncrypted and not isSample then
+                if lower:match("%.epub$") or fmt:find("epub", 1, true) then
+                    local score = 10
+                    if fmt == "epub" then score = score + 5 end
+                    if lower:find("_noimages", 1, true) then score = score - 1 end
+                    if score > bestEpubScore then
+                        bestEpub = name
+                        bestEpubScore = score
+                    end
+                elseif lower:match("%.pdf$") or fmt:find("pdf", 1, true) then
+                    local score = 10
+                    if lower:find("_text%.pdf$") then score = score - 2 end
+                    if lower:find("_bw%.pdf$") then score = score - 1 end
+                    if score > bestPdfScore then
+                        bestPdf = name
+                        bestPdfScore = score
+                    end
+                end
+            end
+        end
+    end
+
+    if formatPref == "pdf" then
+        if bestPdf then return bestPdf, "pdf" end
+        if bestEpub then return bestEpub, "epub" end
+    else
+        if bestEpub then return bestEpub, "epub" end
+        if bestPdf then return bestPdf, "pdf" end
+    end
+    return nil, nil
+end
+
+local function parseAttr(tag, attrName)
+    local pattern1 = attrName .. '%s*=%s*"([^"]*)"'
+    local pattern2 = attrName .. "%s*=%s*'([^']*)'"
+    local val = tag:match(pattern1) or tag:match(pattern2)
+    return val and http_mod.xmlUnescape(val) or nil
+end
+
+local function extractOpdsAcquisitionFromFeed(xml, targetBookId, preferredFormat)
+    local wantPdf = (preferredFormat or "epub"):lower() == "pdf"
+    local wantMime = wantPdf and "application/pdf" or "application/epub+zip"
+    local altMime = wantPdf and "application/epub+zip" or "application/pdf"
+
+    for entry in (xml or ""):gmatch("<entry[%s>](.-)</entry>") do
+        local idRaw = entry:match("<id[^>]*>(.-)</id>")
+        local idVal = idRaw and http_mod.xmlUnescape(idRaw:gsub("^%s+", ""):gsub("%s+$", "")) or ""
+        if idVal == targetBookId then
+            local preferredHref, preferredExt = nil, nil
+            local altHref, altExt = nil, nil
+
+            for linkTag in entry:gmatch("<link%s[^>]->") do
+                local rel = (parseAttr(linkTag, "rel") or ""):lower()
+                local mime = (parseAttr(linkTag, "type") or ""):lower()
+                local href = parseAttr(linkTag, "href")
+                if href and rel:find("http://opds%-spec%.org/acquisition") then
+                    if mime:find(wantMime, 1, true) then
+                        preferredHref = href
+                        preferredExt = wantPdf and "pdf" or "epub"
+                        break
+                    elseif mime:find(altMime, 1, true) then
+                        altHref = href
+                        altExt = wantPdf and "epub" or "pdf"
+                    end
+                end
+            end
+
+            if preferredHref then return preferredHref, preferredExt end
+            if altHref then return altHref, altExt end
+        end
+    end
+    return nil, nil
+end
+
+function M.resolveDownloadCandidates(item, catalogs, http_client)
+    local source = item and item.source
+    local bookId = item and item.book_id
+    local format = (item and item.format or "epub"):lower()
+
+    local valid, valErr = M.validateBookId(source, bookId)
+    if not valid then
+        return nil, valErr
+    end
+
+    local candidates = {}
+
+    if source == "gutenberg" then
+        local ext = "epub"
+        candidates[#candidates + 1] = {
+            url = "https://www.gutenberg.org/ebooks/" .. bookId .. ".epub3.images",
+            ext = ext,
+            headers = {},
+        }
+        candidates[#candidates + 1] = {
+            url = "https://www.gutenberg.org/ebooks/" .. bookId .. ".epub.noimages",
+            ext = ext,
+            headers = {},
+        }
+        candidates[#candidates + 1] = {
+            url = "https://www.gutenberg.org/cache/epub/" .. bookId .. "/pg" .. bookId .. ".epub",
+            ext = ext,
+            headers = {},
+        }
+        return candidates, nil
+    end
+
+    if source == "standard_ebooks" then
+        local underscored = bookId:gsub("/", "_")
+        candidates[#candidates + 1] = {
+            url = "https://standardebooks.org/ebooks/" .. bookId .. "/downloads/" .. underscored .. ".epub?source=download",
+            ext = "epub",
+            headers = {},
+        }
+        candidates[#candidates + 1] = {
+            url = "https://standardebooks.org/ebooks/" .. bookId .. "/downloads/" .. underscored .. ".epub",
+            ext = "epub",
+            headers = {},
+        }
+
+        if http_client then
+            local pageRes = http_client.request({
+                url = "https://standardebooks.org/ebooks/" .. bookId,
+                method = "GET",
+                headers = { ["Accept"] = "text/html" },
+                timeout = 20,
+            })
+            if pageRes and pageRes.status == 200 and pageRes.body then
+                local href = pageRes.body:match('href="(/ebooks/[^"]+%.epub[^"]*)"')
+                if href then
+                    local resolved = http_mod.resolveUrl("https://standardebooks.org/ebooks/" .. bookId, http_mod.xmlUnescape(href))
+                    if resolved and http_mod.splitOrigin(resolved) == "https://standardebooks.org" then
+                        candidates[#candidates + 1] = {
+                            url = resolved,
+                            ext = "epub",
+                            headers = {},
+                        }
+                    end
+                end
+            end
+        end
+        return candidates, nil
+    end
+
+    if source == "internet_archive" then
+        if not http_client then
+            return nil, "HTTP client required to resolve Internet Archive metadata"
+        end
+        local metaUrl = "https://archive.org/metadata/" .. http_mod.urlEncode(bookId) .. "/files"
+        local res, err = http_client.request({
+            url = metaUrl,
+            method = "GET",
+            headers = { ["Accept"] = "application/json" },
+            timeout = 25,
+        })
+        if not res then
+            return nil, "Internet Archive metadata lookup failed: " .. tostring(err)
+        end
+        if res.status ~= 200 then
+            return nil, "Internet Archive metadata returned HTTP " .. tostring(res.status)
+        end
+        local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+        if not ok or type(decoded) ~= "table" then
+            return nil, "Invalid JSON from Internet Archive metadata"
+        end
+        local bestFile, bestExt = pickBestIaFile(decoded.result, format)
+        if not bestFile then
+            return nil, "No downloadable public EPUB or PDF found for Internet Archive ID " .. bookId
+        end
+        candidates[#candidates + 1] = {
+            url = "https://archive.org/download/" .. http_mod.urlEncode(bookId) .. "/" .. http_mod.urlEncodePath(bestFile),
+            ext = bestExt,
+            headers = {},
+        }
+        return candidates, nil
+    end
+
+    if source == "opds" then
+        local catalog = findCatalog(catalogs, item.catalog_id)
+        if not catalog then
+            return nil, "OPDS catalog not found: " .. tostring(item.catalog_id)
+        end
+        if not catalog.base_url or not catalog.base_url:match("^https?://") then
+            return nil, "Invalid OPDS catalog base_url"
+        end
+        local baseOrigin = http_mod.splitOrigin(catalog.base_url)
+        local headers = {}
+        local auth = http_mod.basicAuthHeader(catalog.username, catalog.password)
+        if auth then
+            headers["Authorization"] = auth
+        end
+
+        local acqPath = item.acquisition_path
+        local chosenExt = format
+
+        if acqPath and acqPath ~= "" then
+            if hasDotDot(acqPath) then
+                return nil, "OPDS acquisition_path contains path traversal"
+            end
+            local resolved = http_mod.resolveUrl(catalog.base_url, acqPath)
+            if not resolved or http_mod.splitOrigin(resolved) ~= baseOrigin then
+                return nil, "Refusing OPDS download outside configured catalog origin"
+            end
+            candidates[#candidates + 1] = {
+                url = resolved,
+                ext = chosenExt,
+                headers = headers,
+            }
+            return candidates, nil
+        end
+
+        if not http_client then
+            return nil, "HTTP client required to look up OPDS entry"
+        end
+
+        local feedUrl = catalog.base_url
+        if catalog.search_url and catalog.search_url ~= "" then
+            local searchResolved = catalog.search_url:gsub("{searchTerms}", http_mod.urlEncode(item.title or bookId))
+            if http_mod.splitOrigin(searchResolved) == baseOrigin then
+                feedUrl = searchResolved
+            end
+        end
+
+        local res, err = http_client.request({
+            url = feedUrl,
+            method = "GET",
+            headers = headers,
+            timeout = 25,
+        })
+        if not res then
+            return nil, "OPDS feed lookup failed: " .. tostring(err)
+        end
+        if res.status ~= 200 then
+            return nil, "OPDS feed returned HTTP " .. tostring(res.status)
+        end
+        local foundHref, foundExt = extractOpdsAcquisitionFromFeed(res.body, bookId, format)
+        if not foundHref then
+            return nil, "Could not find acquisition link for OPDS book_id " .. bookId
+        end
+        local resolved = http_mod.resolveUrl(catalog.base_url, foundHref)
+        if not resolved or http_mod.splitOrigin(resolved) ~= baseOrigin then
+            return nil, "Refusing OPDS download outside configured catalog origin"
+        end
+        candidates[#candidates + 1] = {
+            url = resolved,
+            ext = foundExt or chosenExt,
+            headers = headers,
+        }
+        return candidates, nil
+    end
+
+    return nil, "Unsupported source: " .. tostring(source)
+end
+
+local function ensureDir(dir)
+    if not dir or dir == "" then
+        return false, "Download directory is empty"
+    end
+    local okLfs, lfs = pcall(require, "lfs")
+    if okLfs and lfs then
+        local attr = lfs.attributes(dir)
+        if attr and attr.mode == "directory" then
+            return true
+        end
+        local ok = lfs.mkdir(dir)
+        if ok then return true end
+    end
+    -- Fallback mkdir -p (quoted safely against single quotes)
+    local safe = dir:gsub("'", "'\\''")
+    local res = os.execute("mkdir -p '" .. safe .. "'")
+    if res == 0 or res == true then
+        return true
+    end
+    return false, "Could not create download directory: " .. dir
+end
+
+local function looksLikeHtmlFile(path)
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local head = f:read(256) or ""
+    f:close()
+    local lower = head:lower():gsub("^%s+", "")
+    return lower:sub(1, 9) == "<!doctype" or lower:sub(1, 5) == "<html"
+end
+
+function M.downloadItem(item, download_dir, catalogs, http_client)
+    local client = http_client or http_mod.newClient()
+    local candidates, resErr = M.resolveDownloadCandidates(item, catalogs, client)
+    if not candidates or #candidates == 0 then
+        return false, resErr or "No download candidates found"
+    end
+
+    local dirOk, dirErr = ensureDir(download_dir)
+    if not dirOk then
+        return false, dirErr
+    end
+
+    local cleanDir = download_dir:gsub("/+$", "")
+    local lastErr = "All download candidates failed"
+
+    for _, cand in ipairs(candidates) do
+        local filename = M.sanitizeFilename(item.author, item.title, item.book_id, cand.ext)
+        local targetPath = cleanDir .. "/" .. filename
+        local partPath = targetPath .. ".part"
+
+        local ok, resp, dlErr = client.downloadToFile(cand.url, partPath, cand.headers)
+        if ok then
+            local contentType = (resp and resp.headers and resp.headers["content-type"] or ""):lower()
+            if contentType:find("text/html", 1, true) or looksLikeHtmlFile(partPath) then
+                os.remove(partPath)
+                lastErr = "Server returned HTML page instead of a book file"
+            else
+                os.remove(targetPath)
+                local rnOk, rnErr = os.rename(partPath, targetPath)
+                if rnOk then
+                    return true, targetPath
+                end
+                os.remove(partPath)
+                lastErr = "Failed to finalize file: " .. tostring(rnErr)
+            end
+        else
+            os.remove(partPath)
+            lastErr = tostring(dlErr or "download failed")
+        end
+    end
+
+    return false, lastErr
+end
+
+function M.syncPendingQueue(cfg, download_dir, api_client, http_client, progress_cb)
+    local catalogs = {}
+    local fetchedCats = api_client.listCatalogs(cfg, http_client)
+    if type(fetchedCats) == "table" then
+        catalogs = fetchedCats
+    end
+
+    local items, listErr = api_client.listQueue(cfg, "pending", http_client)
+    if not items then
+        return nil, listErr or "Failed to fetch pending queue"
+    end
+
+    local summary = {
+        total = #items,
+        downloaded = 0,
+        failed = 0,
+        results = {},
+    }
+
+    for idx, item in ipairs(items) do
+        if progress_cb then
+            progress_cb(idx, #items, item)
+        end
+        pcall(api_client.updateItem, cfg, item.queue_id, { status = "downloading" }, http_client)
+
+        local ok, pathOrErr = M.downloadItem(item, download_dir, catalogs, http_client)
+        if ok then
+            summary.downloaded = summary.downloaded + 1
+            summary.results[#summary.results + 1] = {
+                queue_id = item.queue_id,
+                title = item.title,
+                status = "downloaded",
+                saved_path = pathOrErr,
+            }
+            pcall(api_client.updateItem, cfg, item.queue_id, {
+                status = "downloaded",
+                saved_path = pathOrErr,
+                error_message = "",
+            }, http_client)
+        else
+            summary.failed = summary.failed + 1
+            summary.results[#summary.results + 1] = {
+                queue_id = item.queue_id,
+                title = item.title,
+                status = "failed",
+                error_message = tostring(pathOrErr),
+            }
+            pcall(api_client.updateItem, cfg, item.queue_id, {
+                status = "failed",
+                error_message = tostring(pathOrErr),
+            }, http_client)
+        end
+    end
+
+    return summary, nil
+end
+
+return M

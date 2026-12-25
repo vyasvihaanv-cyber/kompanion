@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "BookDrop"
+rootProject.name = "Kompanion"
 include(":app")

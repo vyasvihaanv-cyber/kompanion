@@ -9,3 +9,4 @@ relay-server/data/
 relay-server/node_modules/
 .DS_Store
 *.log
+companion-app/.kotlin/

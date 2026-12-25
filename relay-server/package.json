@@ -1,7 +1,7 @@
 {
-  "name": "bookdrop-relay",
+  "name": "kompanion-relay",
   "version": "1.0.0",
-  "description": "Self-hosted ID-only book queue relay server for BookDrop (Android companion + KOReader plugin)",
+  "description": "Self-hosted ID-only book queue relay server for Kompanion (Android companion + KOReader plugin)",
   "type": "module",
   "main": "src/server.js",
   "scripts": {

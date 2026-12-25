@@ -1,1 +1,1 @@
-# BookDrop ProGuard rules
+# Kompanion ProGuard rules

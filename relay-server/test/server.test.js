@@ -19,7 +19,7 @@ async function startTestServer(dataFile) {
 }
 
 function makeTempStore() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bookdrop-relay-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kompanion-relay-test-'));
   return { dir, file: path.join(dir, 'store.json') };
 }
 
@@ -43,7 +43,7 @@ test('health endpoint is unauthenticated and reports service metadata', async ()
     const { status, json } = await req(srv.baseUrl, '/health', { token: null });
     assert.equal(status, 200);
     assert.equal(json.ok, true);
-    assert.equal(json.service, 'bookdrop-relay');
+    assert.equal(json.service, 'kompanion-relay');
   } finally {
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });
@@ -179,10 +179,10 @@ test('handles status transitions, single delete, bulk delete, and catalog sync',
 
     const downloaded = await req(srv.baseUrl, `/api/v1/queue/${id1}`, {
       method: 'PATCH',
-      body: { status: 'downloaded', saved_path: '/mnt/us/documents/BookDrop/Frankenstein.epub' },
+      body: { status: 'downloaded', saved_path: '/mnt/us/documents/Kompanion/Frankenstein.epub' },
     });
     assert.equal(downloaded.status, 200);
-    assert.equal(downloaded.json.item.saved_path, '/mnt/us/documents/BookDrop/Frankenstein.epub');
+    assert.equal(downloaded.json.item.saved_path, '/mnt/us/documents/Kompanion/Frankenstein.epub');
 
     // failed -> pending retry clears error_message
     const failed = await req(srv.baseUrl, `/api/v1/queue/${id2}`, {

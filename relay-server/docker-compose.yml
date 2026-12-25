@@ -1,13 +1,13 @@
 services:
-  bookdrop-relay:
+  kompanion-relay:
     build: .
-    container_name: bookdrop-relay
+    container_name: kompanion-relay
     restart: unless-stopped
     ports:
       - "8787:8787"
     environment:
       PORT: "8787"
-      API_TOKEN: "${BOOKDROP_API_TOKEN:-changeme-bookdrop-token}"
+      API_TOKEN: "${KOMPANION_API_TOKEN:-changeme-kompanion-token}"
       DATA_FILE: "/data/store.json"
     volumes:
       - ./data:/data

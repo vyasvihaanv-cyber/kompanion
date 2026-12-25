@@ -6,11 +6,11 @@ plugins {
 }
 
 android {
-    namespace = "com.bookdrop.companion"
+    namespace = "com.kompanion.app"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.bookdrop.companion"
+        applicationId = "com.kompanion.app"
         minSdk = 26
         targetSdk = 35
         versionCode = 10000
