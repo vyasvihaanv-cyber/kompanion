@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRelayServer } from '../src/server.js';
-import { RelayStore } from '../src/store.js';
+import { RelayStore, validateQueueInput } from '../src/store.js';
 
 async function startTestServer(dataFile) {
   const store = new RelayStore(dataFile);
@@ -47,7 +47,7 @@ async function req(baseUrl, pathname, { method = 'GET', token = null, body, head
   return { status: res.status, json };
 }
 
-test('health endpoint is unauthenticated and reports v1.2.0 metadata', async () => {
+test('health endpoint is unauthenticated and reports v1.3.0 metadata', async () => {
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
@@ -55,7 +55,7 @@ test('health endpoint is unauthenticated and reports v1.2.0 metadata', async () 
     assert.equal(status, 200);
     assert.equal(json.ok, true);
     assert.equal(json.service, 'kompanion-relay');
-    assert.equal(json.version, '1.2.0');
+    assert.equal(json.version, '1.3.0');
   } finally {
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });
@@ -224,4 +224,17 @@ test('firebase-config overrides authDomain when accessed over HTTPS on custom ho
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });
   }
+});
+
+test('wikisource and oapen sources validate strict ID formats', () => {
+  const ok1 = validateQueueInput({ source: 'wikisource', book_id: 'en:Pride_and_Prejudice_(1817)', title: 'Pride and Prejudice' });
+  assert.equal(ok1.error, undefined);
+  const ok2 = validateQueueInput({ source: 'oapen', book_id: '3f1c2a9e-1b2c-4d5e-8f90-a1b2c3d4e5f6', title: 'Open Book', format: 'pdf' });
+  assert.equal(ok2.error, undefined);
+
+  assert.match(validateQueueInput({ source: 'wikisource', book_id: 'Pride and Prejudice', title: 'x' }).error, /Wikisource/);
+  assert.match(validateQueueInput({ source: 'wikisource', book_id: 'en:A/../B', title: 'x' }).error, /traversal/);
+  assert.match(validateQueueInput({ source: 'oapen', book_id: '../etc/passwd', title: 'x' }).error, /traversal|OAPEN/);
+  assert.match(validateQueueInput({ source: 'oapen', book_id: '12345', title: 'x' }).error, /OAPEN/);
+  assert.match(validateQueueInput({ source: 'zlib', book_id: '1', title: 'x' }).error, /Unsupported source/);
 });

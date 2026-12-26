@@ -57,7 +57,7 @@ end
 
 -- Syntax check all plugin files including KOReader UI files
 test("all plugin Lua files compile cleanly under LuaJIT/Lua 5.1", function()
-    for _, fname in ipairs({ "_meta.lua", "kompanion_http.lua", "kompanion_api.lua", "kompanion_resolver.lua", "main.lua" }) do
+    for _, fname in ipairs({ "_meta.lua", "kompanion_http.lua", "kompanion_api.lua", "kompanion_resolver.lua", "kompanion_updater.lua", "main.lua" }) do
         local chunk, err = loadfile(pluginDir .. "/" .. fname)
         assertTrue(chunk ~= nil, fname .. " failed to parse: " .. tostring(err))
     end
@@ -431,6 +431,174 @@ test("standard_ebooks HTML fallback is lazy (only fetched when direct EPUB URLs 
     os.execute("rm -rf '" .. tmpDir .. "'")
 end)
 
+test("wikisource and oapen IDs validate strictly and resolve to direct download URLs", function()
+    assertTrue(resolver.validateBookId("wikisource", "en:Pride_and_Prejudice_(1817)"))
+    assertTrue(resolver.validateBookId("wikisource", "fr:Les_Misérables"))
+    assertFalse(resolver.validateBookId("wikisource", "Pride_and_Prejudice"))
+    assertFalse(resolver.validateBookId("wikisource", "en:Pride and Prejudice"))
+    assertFalse(resolver.validateBookId("wikisource", "en:A/../B"))
+    assertFalse(resolver.validateBookId("wikisource", "toolonglanguage:Title"))
+    local uuid = "0a1b2c3d-4e5f-6789-abcd-ef0123456789"
+    assertTrue(resolver.validateBookId("oapen", uuid))
+    assertFalse(resolver.validateBookId("oapen", uuid:upper()))
+    assertFalse(resolver.validateBookId("oapen", "12345"))
+
+    local ws = resolver.resolveDownloadCandidates({
+        source = "wikisource", book_id = "en:Pride_and_Prejudice_(1817)", format = "epub",
+    }, {}, nil)
+    assertEqual(ws[1].url, "https://ws-export.wmcloud.org/?format=epub-3&lang=en&page=Pride_and_Prejudice_%281817%29")
+    assertEqual(ws[1].ext, "epub")
+    assertTrue(ws[1].timeout >= 120, "ws-export needs a long timeout")
+
+    local oa = resolver.resolveDownloadCandidates({ source = "oapen", book_id = uuid, format = "pdf" }, {}, nil)
+    assertEqual(oa[1].url, "https://library.oapen.org/rest/bitstreams/" .. uuid .. "/retrieve")
+    assertEqual(oa[1].ext, "pdf")
+end)
+
+test("oapen 403 produces a clear network refusal message", function()
+    local tmpDir = makeTempDir()
+    local fakeClient = http_mod.newClient({
+        request_fn = function() return { status = 403, headers = {}, body = "You address is not allowed" } end,
+    })
+    local ok, err = resolver.downloadItem({
+        source = "oapen", book_id = "0a1b2c3d-4e5f-6789-abcd-ef0123456789", title = "T", format = "pdf",
+    }, tmpDir, {}, fakeClient)
+    assertFalse(ok)
+    assertTrue(tostring(err):find("OAPEN refused access", 1, true) ~= nil, tostring(err))
+    os.execute("rm -rf '" .. tmpDir .. "'")
+end)
+
+local updater = require("kompanion_updater")
+
+local function makeUpdaterClient(tag, fileBodies, opts)
+    opts = opts or {}
+    local calls = {}
+    local client = http_mod.newClient({
+        request_fn = function(req)
+            calls[#calls + 1] = req.url
+            if req.url:find("/releases/latest", 1, true) then
+                if opts.rate_limited then
+                    return { status = 403, headers = {}, body = "{}" }
+                end
+                return { status = 200, headers = {}, body = http_mod.jsonEncode({
+                    tag_name = tag, draft = false, prerelease = false, body = "notes",
+                }) }
+            end
+            if req.url:find("/contents/kompanion.koplugin", 1, true) then
+                local list = {}
+                for name, body in pairs(fileBodies) do
+                    list[#list + 1] = {
+                        name = name,
+                        type = "file",
+                        size = (opts.wrong_size == name) and (#body + 5) or #body,
+                        download_url = (opts.foreign == name) and ("https://evil.example/" .. name)
+                            or (updater.RAW_PREFIX .. tag .. "/kompanion.koplugin/" .. name),
+                    }
+                end
+                list[#list + 1] = { name = "tests", type = "dir", size = 0 }
+                return { status = 200, headers = {}, body = http_mod.jsonEncode(list) }
+            end
+            for name, body in pairs(fileBodies) do
+                if req.url == updater.RAW_PREFIX .. tag .. "/kompanion.koplugin/" .. name then
+                    return { status = 200, headers = {}, body = body }
+                end
+            end
+            return { status = 404, headers = {}, body = "nf" }
+        end,
+    })
+    return client, calls
+end
+
+local function writeFile(path, data)
+    local f = assert(io.open(path, "wb"))
+    f:write(data)
+    f:close()
+end
+
+local function fileExistsT(path)
+    local f = io.open(path, "rb")
+    if f then f:close() return true end
+    return false
+end
+
+test("updater compares semantic versions and reads _meta.lua version", function()
+    assertEqual(updater.compareVersions("1.3.0", "1.2.1"), 1)
+    assertEqual(updater.compareVersions("v1.2.1", "1.2.1"), 0)
+    assertEqual(updater.compareVersions("1.2.9", "1.10.0"), -1)
+    assertEqual(updater.compareVersions("2.0", "1.9.9"), 1)
+    assertEqual(updater.compareVersions("garbage", "1.0.0"), 0)
+    assertEqual(updater.currentVersion(pluginDir), "1.3.0")
+end)
+
+test("updater installs verified files in place and cleans up staging", function()
+    local dir = makeTempDir()
+    writeFile(dir .. "/_meta.lua", 'return { version = "1.3.0" }')
+    writeFile(dir .. "/main.lua", "return 'old main'")
+    local newFiles = {
+        ["_meta.lua"] = 'return { version = "1.4.0" }',
+        ["main.lua"] = "return 'new main'",
+        ["kompanion_new.lua"] = "return {}",
+    }
+    local client, calls = makeUpdaterClient("v1.4.0", newFiles)
+    local latest = assert(updater.checkLatest(client))
+    assertEqual(latest.version, "1.4.0")
+    assertEqual(updater.compareVersions(latest.version, updater.currentVersion(dir)), 1)
+    local files = assert(updater.listReleaseFiles(client, latest.tag))
+    assertEqual(#files, 3, "dirs must be skipped")
+    local ok, err = updater.installFiles(client, dir, files)
+    assertTrue(ok, tostring(err))
+    assertEqual(readFile(dir .. "/main.lua"), "return 'new main'")
+    assertEqual(updater.currentVersion(dir), "1.4.0")
+    assertTrue(fileExistsT(dir .. "/kompanion_new.lua"))
+    assertFalse(fileExistsT(dir .. "/main.lua.bak"), "backups must be removed")
+    assertFalse(fileExistsT(dir .. "/main.lua.new"), "staging must be removed")
+    assertTrue(calls[1]:find("api.github.com/repos/vyasvihaanv-cyber/kompanion/releases/latest", 1, true) ~= nil)
+    os.execute("rm -rf '" .. dir .. "'")
+end)
+
+test("updater leaves installed plugin untouched when a file is invalid or wrong size", function()
+    local dir = makeTempDir()
+    writeFile(dir .. "/_meta.lua", 'return { version = "1.3.0" }')
+    writeFile(dir .. "/main.lua", "return 'old main'")
+
+    local client = makeUpdaterClient("v1.4.0", {
+        ["_meta.lua"] = 'return { version = "1.4.0" }',
+        ["main.lua"] = "this is not lua (",
+    })
+    local files = assert(updater.listReleaseFiles(client, "v1.4.0"))
+    local ok, err = updater.installFiles(client, dir, files)
+    assertFalse(ok)
+    assertTrue(tostring(err):find("not valid Lua", 1, true) ~= nil, tostring(err))
+    assertEqual(readFile(dir .. "/main.lua"), "return 'old main'")
+    assertEqual(updater.currentVersion(dir), "1.3.0")
+
+    local client2 = makeUpdaterClient("v1.4.0", {
+        ["_meta.lua"] = 'return { version = "1.4.0" }',
+        ["main.lua"] = "return 1",
+    }, { wrong_size = "main.lua" })
+    local files2 = assert(updater.listReleaseFiles(client2, "v1.4.0"))
+    local ok2, err2 = updater.installFiles(client2, dir, files2)
+    assertFalse(ok2)
+    assertTrue(tostring(err2):find("Size mismatch", 1, true) ~= nil, tostring(err2))
+    assertEqual(readFile(dir .. "/main.lua"), "return 'old main'")
+    os.execute("rm -rf '" .. dir .. "'")
+end)
+
+test("updater refuses foreign download URLs and reports GitHub rate limits", function()
+    local client = makeUpdaterClient("v1.4.0", {
+        ["_meta.lua"] = "return {}",
+        ["main.lua"] = "return 1",
+    }, { foreign = "main.lua" })
+    local files, err = updater.listReleaseFiles(client, "v1.4.0")
+    assertTrue(files == nil)
+    assertTrue(tostring(err):find("Unexpected download location", 1, true) ~= nil, tostring(err))
+
+    local limited = makeUpdaterClient("v1.4.0", {}, { rate_limited = true })
+    local latest, lerr = updater.checkLatest(limited)
+    assertTrue(latest == nil)
+    assertTrue(tostring(lerr):find("rate limit", 1, true) ~= nil, tostring(lerr))
+end)
+
 test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeCall, queue cap, and heap < 2MB", function()
     local stubNames = {
         "datastorage",
@@ -447,6 +615,8 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         "kompanion_http",
         "kompanion_api",
         "kompanion_resolver",
+        "kompanion_updater",
+        "ui/widget/confirmbox",
         "main",
     }
     local savedLoaded = {}
@@ -467,6 +637,8 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         local lastInputDialog = nil
         local lastMenu = nil
         local pairClaimCalls = 0
+        local updateChecks = 0
+        local lastConfirm = nil
         local lastClaimBody = nil
         local queueItems = {}
         for i = 1, 60 do
@@ -544,6 +716,12 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         package.loaded["ui/network/manager"] = {
             runWhenOnline = function(_, fn) fn() end,
         }
+        package.loaded["ui/widget/confirmbox"] = {
+            new = function(_, opts)
+                lastConfirm = opts
+                return opts
+            end,
+        }
         package.loaded["ui/event"] = {
             new = function(_, name) return { name = name } end,
         }
@@ -564,6 +742,13 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
                             headers = { ["content-type"] = "application/json" },
                             body = http_mod.jsonEncode({ sync_key = "kmp_ui_test_999", device_id = "kindle-ui-1" }),
                         }
+                    elseif req.url:find("/releases/latest", 1, true) then
+                        updateChecks = updateChecks + 1
+                        return {
+                            status = 200,
+                            headers = { ["content-type"] = "application/json" },
+                            body = http_mod.jsonEncode({ tag_name = "v9.9.9", draft = false, prerelease = false }),
+                        }
                     elseif req.url:find("/api/v1/queue", 1, true) then
                         return {
                             status = 200,
@@ -578,6 +763,7 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         package.loaded["kompanion_http"] = fakeHttpMod
         package.loaded["kompanion_api"] = nil
         package.loaded["kompanion_resolver"] = nil
+        package.loaded["kompanion_updater"] = nil
 
         local Kompanion = dofile(pluginDir .. "/main.lua")
         local registered = false
@@ -638,6 +824,32 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         assertTrue(lastMenu.title:find("50/60", 1, true) ~= nil)
         lastMenu.close_callback()
         assertEqual(#lastMenu.item_table, 0, "close_callback must clear menu entries")
+
+        -- 4b. Manual "Check for updates" asks before installing (never auto-installs)
+        local updateEntry = nil
+        for _, entry in ipairs(sub) do
+            if entry.text == "Check for updates" then updateEntry = entry end
+        end
+        assertTrue(updateEntry ~= nil, "missing Check for updates menu entry")
+        updateEntry.callback()
+        assertEqual(updateChecks, 1)
+        assertTrue(lastConfirm ~= nil, "update prompt must be shown")
+        assertTrue(lastConfirm.text:find("v9.9.9", 1, true) ~= nil)
+        assertTrue(lastConfirm.text:find("v1.3.0", 1, true) ~= nil)
+        assertTrue(type(lastConfirm.ok_callback) == "function")
+        lastConfirm = nil
+
+        -- 4c. Wi-Fi auto-check runs at most once per day and stays silent when up to date
+        settingsStore.last_update_check = nil
+        plugin:onNetworkConnected()
+        assertEqual(updateChecks, 2, "first Wi-Fi connect should check for updates")
+        plugin:onNetworkConnected()
+        assertEqual(updateChecks, 2, "second connect within 24h must not re-check")
+        settingsStore.auto_update_check = false
+        settingsStore.last_update_check = 0
+        plugin:onNetworkConnected()
+        assertEqual(updateChecks, 2, "disabled auto-check must not hit GitHub")
+        lastConfirm = nil
 
         -- 5. LuaJIT heap memory check (< 2 MB, far below 15 MB Kindle RAM target)
         queueItems = nil

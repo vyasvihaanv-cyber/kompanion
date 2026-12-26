@@ -144,7 +144,15 @@ fun BrowseScreen(
             onValueChange = onQueryChange,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            placeholder = { Text("Search title, author, or leave blank to browse") },
+            placeholder = {
+                Text(
+                    if (state.selectedSource == BookSource.WIKISOURCE) {
+                        "Search Wikisource (prefix fr: / de: for other languages)"
+                    } else {
+                        "Search title, author, or leave blank to browse"
+                    },
+                )
+            },
             trailingIcon = {
                 IconButton(onClick = onSearch) {
                     Icon(Icons.Default.Search, contentDescription = "Search")
@@ -372,6 +380,8 @@ private fun QuickAddBookDialog(
                                 BookSource.GUTENBERG -> "e.g. 1342"
                                 BookSource.STANDARD_EBOOKS -> "e.g. jane-austen/pride-and-prejudice"
                                 BookSource.INTERNET_ARCHIVE -> "e.g. mobydickorwhale01melv"
+                                BookSource.WIKISOURCE -> "e.g. en:Pride_and_Prejudice_(1817)"
+                                BookSource.OAPEN -> "OAPEN file (bitstream) UUID"
                                 BookSource.OPDS -> "OPDS entry <id>"
                             }
                         )

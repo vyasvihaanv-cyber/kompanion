@@ -59,6 +59,7 @@ function Kompanion:getConfig()
         device_id = settings:readSetting("device_id") or "default",
         download_dir = settings:readSetting("download_dir") or defaultDownloadDir(),
         auto_sync_wifi = settings:readSetting("auto_sync_wifi") == true,
+        auto_update_check = settings:readSetting("auto_update_check") ~= false,
     }
 end
 
@@ -253,6 +254,118 @@ function Kompanion:testConnection()
                 version,
                 pendingCount
             ), 4)
+        end)
+    end)
+end
+
+function Kompanion:getVersion()
+    local updater = require("kompanion_updater")
+    return updater.currentVersion(PLUGIN_DIR)
+end
+
+-- silent = true: background check (no messages unless an update exists).
+function Kompanion:checkForUpdates(silent)
+    local function run()
+        self:safeCall(function()
+            local UIManager = require("ui/uimanager")
+            local notice
+            if not silent then
+                local InfoMessage = require("ui/widget/infomessage")
+                notice = InfoMessage:new{ text = _("Checking for Kompanion updates...") }
+                UIManager:show(notice)
+                if UIManager.forceRePaint then
+                    UIManager:forceRePaint()
+                end
+            end
+
+            local updater = require("kompanion_updater")
+            local http_mod = require("kompanion_http")
+            local client = http_mod.newClient()
+            local latest, err = updater.checkLatest(client)
+            client = nil
+            if notice then
+                UIManager:close(notice)
+            end
+            self:saveSetting("last_update_check", os.time())
+
+            if not latest then
+                collectgarbage("collect")
+                if not silent then
+                    self:showMessage(_("Update check failed:\n") .. tostring(err), 5)
+                end
+                return
+            end
+
+            local current = updater.currentVersion(PLUGIN_DIR)
+            if updater.compareVersions(latest.version, current) <= 0 then
+                latest = nil
+                collectgarbage("collect")
+                if not silent then
+                    self:showMessage(string.format(_("Kompanion is up to date (v%s)."), current), 3)
+                end
+                return
+            end
+
+            local ConfirmBox = require("ui/widget/confirmbox")
+            UIManager:show(ConfirmBox:new{
+                text = string.format(
+                    _("Kompanion v%s is available (you have v%s).\n\nUpdate now?"),
+                    latest.version,
+                    current
+                ),
+                ok_text = _("Update"),
+                cancel_text = _("Later"),
+                ok_callback = function()
+                    self:installUpdate(latest.tag, latest.version)
+                end,
+            })
+        end)
+    end
+
+    if silent then
+        run()
+    else
+        local NetworkMgr = require("ui/network/manager")
+        NetworkMgr:runWhenOnline(run)
+    end
+end
+
+function Kompanion:installUpdate(tag, version)
+    local NetworkMgr = require("ui/network/manager")
+    NetworkMgr:runWhenOnline(function()
+        self:safeCall(function()
+            local UIManager = require("ui/uimanager")
+            local InfoMessage = require("ui/widget/infomessage")
+            local notice = InfoMessage:new{ text = string.format(_("Downloading Kompanion v%s..."), version) }
+            UIManager:show(notice)
+            if UIManager.forceRePaint then
+                UIManager:forceRePaint()
+            end
+
+            local updater = require("kompanion_updater")
+            local http_mod = require("kompanion_http")
+            local client = http_mod.newClient()
+            local files, err = updater.listReleaseFiles(client, tag)
+            local ok = false
+            if files then
+                ok, err = updater.installFiles(client, PLUGIN_DIR, files)
+            end
+            files = nil
+            client = nil
+            UIManager:close(notice)
+            collectgarbage("collect")
+
+            if not ok then
+                self:showMessage(_("Update failed:\n") .. tostring(err), 6)
+                return
+            end
+
+            local doneText = string.format(_("Kompanion updated to v%s.\nRestart KOReader to finish."), version)
+            if UIManager.askForRestart then
+                UIManager:askForRestart(doneText)
+            else
+                self:showMessage(doneText, 6)
+            end
         end)
     end)
 end
@@ -461,8 +574,34 @@ function Kompanion:openQueueMenu()
     end)
 end
 
+local UPDATE_CHECK_INTERVAL = 24 * 60 * 60
+
+function Kompanion:maybeAutoCheckUpdates(cfg)
+    if not cfg.auto_update_check then
+        return false
+    end
+    local last = tonumber(self:getSettings():readSetting("last_update_check")) or 0
+    local now = os.time()
+    if now - last < UPDATE_CHECK_INTERVAL and now >= last then
+        return false
+    end
+    -- Record the attempt up front so flaky Wi-Fi can't trigger repeated checks.
+    self:saveSetting("last_update_check", now)
+    local UIManager = require("ui/uimanager")
+    local runCheck = function()
+        self:checkForUpdates(true)
+    end
+    if UIManager.scheduleIn then
+        UIManager:scheduleIn(15, runCheck)
+    else
+        runCheck()
+    end
+    return true
+end
+
 function Kompanion:onNetworkConnected()
     local cfg = self:getConfig()
+    pcall(self.maybeAutoCheckUpdates, self, cfg)
     if not cfg.auto_sync_wifi or cfg.relay_url == "" then
         return
     end
@@ -508,6 +647,14 @@ function Kompanion:addToMainMenu(menu_items)
                 callback = function()
                     self:safeCall(function()
                         self:testConnection()
+                    end)
+                end,
+            },
+            {
+                text = _("Check for updates"),
+                callback = function()
+                    self:safeCall(function()
+                        self:checkForUpdates(false)
                     end)
                 end,
             },
@@ -575,6 +722,25 @@ function Kompanion:addToMainMenu(menu_items)
                                 self:saveSetting("auto_sync_wifi", not self:getConfig().auto_sync_wifi)
                             end)
                         end,
+                    },
+                    {
+                        text = _("Auto-check for updates (daily on Wi-Fi)"),
+                        checked_func = function()
+                            return self:getConfig().auto_update_check
+                        end,
+                        callback = function()
+                            self:safeCall(function()
+                                self:saveSetting("auto_update_check", not self:getConfig().auto_update_check)
+                            end)
+                        end,
+                    },
+                    {
+                        text_func = function()
+                            local okV, v = pcall(self.getVersion, self)
+                            return _("Plugin version: ") .. (okV and tostring(v) or "?")
+                        end,
+                        keep_menu_open = true,
+                        callback = function() end,
                     },
                 },
             },

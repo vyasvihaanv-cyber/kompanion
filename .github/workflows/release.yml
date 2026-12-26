@@ -9,7 +9,7 @@ on:
       tag:
         description: 'Release tag to create or update (e.g. v1.2.0)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
@@ -53,13 +53,39 @@ jobs:
           sudo apt-get install -y -qq luajit
           luajit kompanion.koplugin/tests/test_kompanion.lua
 
+      - name: Decode stable release signing key
+        env:
+          KOMPANION_KEYSTORE_BASE64: ${{ secrets.KOMPANION_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "${KOMPANION_KEYSTORE_BASE64}" ]; then
+            echo "::error::KOMPANION_KEYSTORE_BASE64 secret is missing; refusing to ship a debug-signed APK (in-app updates would break)."
+            exit 1
+          fi
+          echo "${KOMPANION_KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/kompanion-release.jks"
+          echo "KOMPANION_KEYSTORE_PATH=${RUNNER_TEMP}/kompanion-release.jks" >> "${GITHUB_ENV}"
+
       - name: Build and test Android release APK
         working-directory: companion-app
+        env:
+          KOMPANION_KEYSTORE_PASSWORD: ${{ secrets.KOMPANION_KEYSTORE_PASSWORD }}
+          KOMPANION_KEY_ALIAS: ${{ secrets.KOMPANION_KEY_ALIAS }}
+          KOMPANION_KEY_PASSWORD: ${{ secrets.KOMPANION_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease \
             -x lintVitalRelease -x lintVitalAnalyzeRelease -x lintVitalReportRelease \
             --no-daemon
+
+      - name: Verify APK is signed with the stable Kompanion key
+        run: |
+          APKSIGNER="${ANDROID_HOME}/build-tools/$(ls "${ANDROID_HOME}/build-tools" | sort -V | tail -1)/apksigner"
+          CERT=$("${APKSIGNER}" verify --print-certs companion-app/app/build/outputs/apk/release/app-release.apk | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+          echo "APK signer SHA-256: ${CERT}"
+          if [ "${CERT}" != "67a396335e463074bac99801acd14a50d604feff841e28a06b9c7531c22bf8fc" ]; then
+            echo "::error::APK is not signed with the stable Kompanion release key"
+            exit 1
+          fi
+          rm -f "${KOMPANION_KEYSTORE_PATH}"
 
       - name: Package release assets
         run: |
@@ -83,7 +109,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
+          EXTRA=""
+          if [ -f ".github/release-notes/${TAG}.md" ]; then
+            EXTRA="$(cat ".github/release-notes/${TAG}.md")"
+          fi
           NOTES=$(cat <<EOF
+          ${EXTRA}
+
           Kompanion ${TAG} — out-of-the-box, ID-only book queueing from Android to Kindle (KOReader) with 6-digit device linking.
 
           ### Assets

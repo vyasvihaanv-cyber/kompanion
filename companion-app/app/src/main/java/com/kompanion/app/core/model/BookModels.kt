@@ -7,6 +7,8 @@ enum class BookSource(val wireValue: String, val label: String) {
     GUTENBERG("gutenberg", "Gutenberg"),
     STANDARD_EBOOKS("standard_ebooks", "Standard Ebooks"),
     INTERNET_ARCHIVE("internet_archive", "Open Library"),
+    WIKISOURCE("wikisource", "Wikisource"),
+    OAPEN("oapen", "OAPEN"),
     OPDS("opds", "OPDS");
 
     companion object {

@@ -20,6 +20,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,6 +51,8 @@ fun SettingsScreen(
     onTestConnection: (String, String, String) -> Unit,
     onClaimPairCode: (String, String) -> Unit,
     onGenerateKindleCode: () -> Unit,
+    onCheckForUpdates: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
 ) {
     var relayUrl by remember(state.relayConfig.relayUrl) {
         mutableStateOf(state.relayConfig.relayUrl.ifBlank { DEFAULT_RELAY_URL })
@@ -297,6 +300,55 @@ fun SettingsScreen(
                     Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Copy Snippet")
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Text(
+                    text = "App updates",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Installed version: ${state.appVersion}. Kompanion checks GitHub for updates each time it opens and always asks before installing.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                state.updateStatus?.let {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = it, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                }
+                state.updateProgress?.let { p ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onCheckForUpdates,
+                        enabled = !state.isCheckingUpdate && state.updateProgress == null,
+                    ) {
+                        if (state.isCheckingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                        }
+                        Text("Check for updates")
+                    }
+                    state.availableUpdate?.let { rel ->
+                        Button(
+                            onClick = onInstallUpdate,
+                            enabled = state.updateProgress == null,
+                        ) {
+                            Text("Install ${rel.version}")
+                        }
+                    }
                 }
             }
         }

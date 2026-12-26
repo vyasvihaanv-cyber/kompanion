@@ -11,7 +11,9 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -25,7 +27,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.kompanion.app.ui.KompanionViewModel
@@ -70,6 +77,32 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
             snackbarHostState.showSnackbar(msg)
             vm.clearSnackbar()
         }
+    }
+
+    val pendingUpdate = state.availableUpdate
+    if (state.showUpdateDialog && pendingUpdate != null) {
+        AlertDialog(
+            onDismissRequest = vm::dismissUpdateDialog,
+            title = { Text("Update available") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text("Kompanion ${pendingUpdate.version} is available (you have ${state.appVersion}).")
+                    if (pendingUpdate.notes.isNotBlank()) {
+                        Text("\n" + pendingUpdate.notes)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = vm::installUpdate) { Text("Install") }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissUpdateDialog) { Text("Later") }
+            },
+        )
     }
 
     Scaffold(
@@ -122,6 +155,8 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
                     onTestConnection = vm::testRelayConnection,
                     onClaimPairCode = vm::claimPhonePairCode,
                     onGenerateKindleCode = vm::generateKindlePairCode,
+                    onCheckForUpdates = { vm.checkForUpdates(manual = true) },
+                    onInstallUpdate = vm::installUpdate,
                 )
             }
         }

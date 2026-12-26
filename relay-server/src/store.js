@@ -6,6 +6,8 @@ export const ALLOWED_SOURCES = new Set([
   'gutenberg',
   'standard_ebooks',
   'internet_archive',
+  'wikisource',
+  'oapen',
   'opds',
 ]);
 
@@ -23,6 +25,10 @@ const FORBIDDEN_BINARY_FIELDS = ['file', 'content', 'data', 'base64', 'bytes', '
 const GUTENBERG_ID_RE = /^\d+$/;
 const STANDARD_EBOOKS_ID_RE = /^[a-z0-9-]+(\/[a-z0-9-]+)+$/;
 const INTERNET_ARCHIVE_ID_RE = /^[A-Za-z0-9._-]+$/;
+// Wikisource: "<lang>:<Page_title>", e.g. "en:Pride_and_Prejudice_(1817)"
+const WIKISOURCE_ID_RE = /^[a-z][a-z-]{1,11}:[^\s#<>[\]{}|]+$/;
+// OAPEN: DSpace bitstream UUID of the open-access PDF/EPUB file
+const OAPEN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const PAIR_CODE_RE = /^\d{6}$/;
@@ -106,6 +112,12 @@ export function validateQueueInput(body) {
   }
   if (source === 'internet_archive' && !INTERNET_ARCHIVE_ID_RE.test(bookId)) {
     return { error: 'Internet Archive book_id may only contain letters, digits, dots, underscores, and hyphens.' };
+  }
+  if (source === 'wikisource' && !WIKISOURCE_ID_RE.test(bookId)) {
+    return { error: 'Wikisource book_id must look like "en:Page_title".' };
+  }
+  if (source === 'oapen' && !OAPEN_ID_RE.test(bookId)) {
+    return { error: 'OAPEN book_id must be a lowercase bitstream UUID.' };
   }
 
   const title = typeof body.title === 'string' ? body.title.trim() : '';

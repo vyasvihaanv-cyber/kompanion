@@ -1,5 +1,6 @@
 -- Kompanion ID-to-download-URL resolver and downloader (Lua 5.1 / LuaJIT compatible).
--- Supports ONLY: gutenberg, standard_ebooks, internet_archive, and generic OPDS 1.2 catalogs.
+-- Supports ONLY: gutenberg, standard_ebooks, internet_archive, wikisource, oapen,
+-- and generic OPDS 1.2 catalogs.
 
 local http_mod = require("kompanion_http")
 
@@ -48,6 +49,22 @@ function M.validateBookId(source, book_id)
         end
         return true
     elseif source == "opds" then
+        return true
+    elseif source == "wikisource" then
+        local lang, title = book_id:match("^([a-z][a-z%-]+):(.+)$")
+        if not lang or #lang > 12 then
+            return false, "Wikisource book_id must look like en:Page_title"
+        end
+        if title:find("[%s#<>%[%]{}|]") then
+            return false, "Wikisource page title contains invalid characters"
+        end
+        return true
+    elseif source == "oapen" then
+        local h = "[0-9a-f]"
+        local uuidPat = "^" .. h:rep(8) .. "%-" .. h:rep(4) .. "%-" .. h:rep(4) .. "%-" .. h:rep(4) .. "%-" .. h:rep(12) .. "$"
+        if not book_id:match(uuidPat) then
+            return false, "OAPEN book_id must be a lowercase bitstream UUID"
+        end
         return true
     else
         return false, "Unsupported source: " .. tostring(source)
@@ -279,6 +296,28 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
         return candidates, nil
     end
 
+    if source == "wikisource" then
+        local lang, title = bookId:match("^([a-z][a-z%-]+):(.+)$")
+        candidates[#candidates + 1] = {
+            url = "https://ws-export.wmcloud.org/?format=epub-3&lang=" .. lang .. "&page=" .. http_mod.urlEncode(title),
+            ext = "epub",
+            headers = {},
+            timeout = 180,
+        }
+        return candidates, nil
+    end
+
+    if source == "oapen" then
+        local ext = (format == "pdf") and "pdf" or "epub"
+        candidates[#candidates + 1] = {
+            url = "https://library.oapen.org/rest/bitstreams/" .. bookId .. "/retrieve",
+            ext = ext,
+            headers = {},
+            timeout = 120,
+        }
+        return candidates, nil
+    end
+
     if source == "opds" then
         local catalog = findCatalog(catalogs, item.catalog_id)
         if not catalog then
@@ -465,7 +504,7 @@ function M.downloadItem(item, download_dir, catalogs, http_client)
         local targetPath = cleanDir .. "/" .. filename
         local partPath = targetPath .. ".part"
 
-        local ok, resp, dlErr = client.downloadToFile(cand.url, partPath, cand.headers)
+        local ok, resp, dlErr = client.downloadToFile(cand.url, partPath, cand.headers, { timeout = cand.timeout })
         if ok then
             local contentType = (resp and resp.headers and resp.headers["content-type"] or ""):lower()
             if contentType:find("text/html", 1, true) or looksLikeHtmlFile(partPath) then
@@ -483,6 +522,11 @@ function M.downloadItem(item, download_dir, catalogs, http_client)
         else
             os.remove(partPath)
             lastErr = tostring(dlErr or "download failed")
+            if lastErr == "HTTP 403" and item.source == "oapen" then
+                lastErr = "OAPEN refused access from this network (HTTP 403)"
+            elseif lastErr == "HTTP 403" and item.source == "wikisource" then
+                lastErr = "Wikisource export service refused access from this network (HTTP 403)"
+            end
         end
         return false, nil
     end

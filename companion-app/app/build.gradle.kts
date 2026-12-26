@@ -13,17 +13,36 @@ android {
         applicationId = "com.kompanion.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10201
-        versionName = "1.2.1"
+        versionCode = 10300
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    // Stable release key (from CI secrets) so in-app updates can install over
+    // the previous version. Local builds without the env vars fall back to debug.
+    val releaseKeystorePath = System.getenv("KOMPANION_KEYSTORE_PATH")
+    val hasReleaseKey = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = System.getenv("KOMPANION_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KOMPANION_KEY_ALIAS")
+                keyPassword = System.getenv("KOMPANION_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

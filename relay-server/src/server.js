@@ -220,7 +220,7 @@ export function createRelayServer({
         return sendJson(res, 200, {
           ok: true,
           service: 'kompanion-relay',
-          version: '1.2.0',
+          version: '1.3.0',
           backend: activeStore.backend || 'file',
         });
       }

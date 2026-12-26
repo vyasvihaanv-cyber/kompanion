@@ -287,6 +287,8 @@ sourceSelect.addEventListener('change', () => {
     gutenberg: 'e.g. 1342',
     standard_ebooks: 'e.g. jane-austen/pride-and-prejudice',
     internet_archive: 'e.g. mobydickorwhale01melv',
+    wikisource: 'e.g. en:Pride_and_Prejudice_(1817)',
+    oapen: 'e.g. 3f1c2a9e-1b2c-4d5e-8f90-a1b2c3d4e5f6',
     opds: 'OPDS entry <id>',
   };
   bookIdInput.placeholder = placeholders[sourceSelect.value] || '';

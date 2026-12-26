@@ -4,9 +4,12 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.kompanion.app.core.catalog.GutenbergClient
+import com.kompanion.app.BuildConfig
 import com.kompanion.app.core.catalog.InternetArchiveClient
+import com.kompanion.app.core.catalog.OapenClient
 import com.kompanion.app.core.catalog.OpdsClient
 import com.kompanion.app.core.catalog.StandardEbooksClient
+import com.kompanion.app.core.catalog.WikisourceClient
 import com.kompanion.app.core.model.BookSearchResult
 import com.kompanion.app.core.model.BookSource
 import com.kompanion.app.core.model.OpdsCatalogConfig
@@ -14,6 +17,8 @@ import com.kompanion.app.core.model.QueueItem
 import com.kompanion.app.core.model.RelayConfig
 import com.kompanion.app.core.relay.RelayClient
 import com.kompanion.app.core.storage.SettingsStore
+import com.kompanion.app.core.update.AppRelease
+import com.kompanion.app.core.update.UpdateManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,6 +45,12 @@ data class KompanionUiState(
     val activePairCode: String? = null,
     val isPairing: Boolean = false,
     val snackbarMessage: String? = null,
+    val appVersion: String = BuildConfig.VERSION_NAME,
+    val availableUpdate: AppRelease? = null,
+    val showUpdateDialog: Boolean = false,
+    val isCheckingUpdate: Boolean = false,
+    val updateProgress: Float? = null,
+    val updateStatus: String? = null,
 )
 
 class KompanionViewModel(application: Application) : AndroidViewModel(application) {
@@ -47,6 +58,9 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
     private val gutenbergClient = GutenbergClient()
     private val standardEbooksClient = StandardEbooksClient()
     private val internetArchiveClient = InternetArchiveClient()
+    private val wikisourceClient = WikisourceClient()
+    private val oapenClient = OapenClient()
+    private val updateManager = UpdateManager(application)
     private val opdsClient = OpdsClient()
     private val relayClient = RelayClient()
 
@@ -67,6 +81,8 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
             refreshQueue()
         }
         runSearch("")
+        updateManager.cleanupDownloads()
+        checkForUpdates(manual = false)
     }
 
     fun clearSnackbar() {
@@ -98,6 +114,8 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     BookSource.GUTENBERG -> gutenbergClient.search(query)
                     BookSource.STANDARD_EBOOKS -> standardEbooksClient.search(query)
                     BookSource.INTERNET_ARCHIVE -> internetArchiveClient.search(query)
+                    BookSource.WIKISOURCE -> wikisourceClient.search(query)
+                    BookSource.OAPEN -> oapenClient.search(query)
                     BookSource.OPDS -> {
                         val cat = current.catalogs.firstOrNull { it.id == current.selectedCatalogId }
                             ?: current.catalogs.firstOrNull()
@@ -393,6 +411,82 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         isPairing = false,
                         snackbarMessage = "Could not create Kindle code: ${e.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Automatic on launch (silent unless an update exists) and manual from Settings. */
+    fun checkForUpdates(manual: Boolean = true) {
+        if (_state.value.isCheckingUpdate || _state.value.updateProgress != null) return
+        viewModelScope.launch {
+            _state.update { it.copy(isCheckingUpdate = true, updateStatus = if (manual) "Checking for updates..." else it.updateStatus) }
+            try {
+                val latest = updateManager.fetchLatest()
+                if (UpdateManager.isNewer(latest.version, BuildConfig.VERSION_NAME)) {
+                    _state.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = latest,
+                            showUpdateDialog = true,
+                            updateStatus = "Version ${latest.version} is available.",
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = null,
+                            updateStatus = if (manual) "You're on the latest version (${BuildConfig.VERSION_NAME})." else it.updateStatus,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateStatus = if (manual) "Update check failed: ${e.message}" else it.updateStatus,
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        _state.update { it.copy(showUpdateDialog = false) }
+    }
+
+    /** Downloads + verifies the APK, then hands it to Android, which asks the user to confirm. */
+    fun installUpdate() {
+        val release = _state.value.availableUpdate ?: return
+        if (_state.value.updateProgress != null) return
+        _state.update { it.copy(showUpdateDialog = false) }
+        if (!updateManager.canInstallPackages()) {
+            _state.update {
+                it.copy(
+                    updateStatus = "Allow \"Install unknown apps\" for Kompanion, then tap Install again.",
+                    snackbarMessage = "Allow Kompanion to install updates, then tap Install again.",
+                )
+            }
+            runCatching { updateManager.openInstallPermissionSettings() }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(updateProgress = 0f, updateStatus = "Downloading ${release.version}...") }
+            try {
+                val apk = updateManager.download(release) { p ->
+                    _state.update { it.copy(updateProgress = p) }
+                }
+                _state.update { it.copy(updateStatus = "Verified. Waiting for Android to confirm the install...") }
+                updateManager.install(apk)
+                _state.update { it.copy(updateProgress = null) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        updateProgress = null,
+                        updateStatus = "Update failed: ${e.message}",
+                        snackbarMessage = "Update failed: ${e.message}",
                     )
                 }
             }

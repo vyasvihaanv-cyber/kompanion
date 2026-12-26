@@ -4,7 +4,7 @@ rules_version = '2';
 // - Collection queue_items/{queueId}:
 //   queue_id (string, <=128, immutable, == queueId), ownerId (string, <=128, immutable),
 //   device_id (string, 1..64, matches ^[A-Za-z0-9._-]+$),
-//   source (string: gutenberg|standard_ebooks|internet_archive|opds, immutable),
+//   source (string: gutenberg|standard_ebooks|internet_archive|wikisource|oapen|opds, immutable),
 //   book_id (string, 1..256, immutable), title (string, 1..300), author (string, <=300),
 //   format (string: epub|pdf), cover_url (string, <=1024, empty or http(s)://),
 //   catalog_id (string, <=128), acquisition_path (string, <=1024),
@@ -57,7 +57,7 @@ service cloud.firestore {
         && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
         && data.device_id is string && data.device_id.size() > 0 && data.device_id.size() <= 64
         && data.device_id.matches('^[A-Za-z0-9._-]+$')
-        && data.source is string && data.source in ['gutenberg', 'standard_ebooks', 'internet_archive', 'opds']
+        && data.source is string && data.source in ['gutenberg', 'standard_ebooks', 'internet_archive', 'wikisource', 'oapen', 'opds']
         && data.book_id is string && data.book_id.size() > 0 && data.book_id.size() <= 256
         && data.title is string && data.title.size() > 0 && data.title.size() <= 300
         && data.author is string && data.author.size() <= 300

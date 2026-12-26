@@ -406,7 +406,7 @@ local DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024
 
 function M.newClient(opts)
     opts = opts or {}
-    local userAgent = opts.user_agent or "Kompanion-KOReader/1.2.1"
+    local userAgent = opts.user_agent or "Kompanion-KOReader/1.3.0"
     local maxRedirects = opts.max_redirects or 5
     local customRequestFn = opts.request_fn
 
@@ -562,7 +562,9 @@ function M.newClient(opts)
         end
     end
 
-    function client.downloadToFile(url, targetPath, headers)
+    -- opts (optional): { timeout = seconds, max_bytes = cap for non-streamed fallback }
+    function client.downloadToFile(url, targetPath, headers, opts)
+        opts = opts or {}
         local okLtn12, ltn12 = pcall(require, "ltn12")
         local useStream = okLtn12 and ltn12 and not customRequestFn
         local currentFile = nil
@@ -612,7 +614,8 @@ function M.newClient(opts)
             headers = headers or {},
             sink_factory = sinkFactory,
             follow_redirects = true,
-            timeout = 60,
+            timeout = opts.timeout or 60,
+            max_bytes = opts.max_bytes,
         })
 
         if not res then
@@ -638,6 +641,7 @@ function M.newClient(opts)
         end
 
         res.body = nil
+        res.bytes_written = bytesWritten
         collectgarbage("step", 16)
 
         if res.status ~= 200 then
