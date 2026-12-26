@@ -233,28 +233,6 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
             ext = "epub",
             headers = {},
         }
-
-        if http_client then
-            local pageRes = http_client.request({
-                url = "https://standardebooks.org/ebooks/" .. bookId,
-                method = "GET",
-                headers = { ["Accept"] = "text/html" },
-                timeout = 20,
-            })
-            if pageRes and pageRes.status == 200 and pageRes.body then
-                local href = pageRes.body:match('href="(/ebooks/[^"]+%.epub[^"]*)"')
-                if href then
-                    local resolved = http_mod.resolveUrl("https://standardebooks.org/ebooks/" .. bookId, http_mod.xmlUnescape(href))
-                    if resolved and http_mod.splitOrigin(resolved) == "https://standardebooks.org" then
-                        candidates[#candidates + 1] = {
-                            url = resolved,
-                            ext = "epub",
-                            headers = {},
-                        }
-                    end
-                end
-            end
-        end
         return candidates, nil
     end
 
@@ -268,18 +246,28 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
             method = "GET",
             headers = { ["Accept"] = "application/json" },
             timeout = 25,
+            max_bytes = 1024 * 1024,
         })
         if not res then
             return nil, "Internet Archive metadata lookup failed: " .. tostring(err)
         end
         if res.status ~= 200 then
-            return nil, "Internet Archive metadata returned HTTP " .. tostring(res.status)
+            local status = res.status
+            res = nil
+            return nil, "Internet Archive metadata returned HTTP " .. tostring(status)
         end
         local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+        res.body = nil
         if not ok or type(decoded) ~= "table" then
+            decoded = nil
+            res = nil
+            collectgarbage("step", 32)
             return nil, "Invalid JSON from Internet Archive metadata"
         end
         local bestFile, bestExt = pickBestIaFile(decoded.result, format)
+        decoded = nil
+        res = nil
+        collectgarbage("step", 32)
         if not bestFile then
             return nil, "No downloadable public EPUB or PDF found for Internet Archive ID " .. bookId
         end
@@ -342,14 +330,19 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
             method = "GET",
             headers = headers,
             timeout = 25,
+            max_bytes = 512 * 1024,
         })
         if not res then
             return nil, "OPDS feed lookup failed: " .. tostring(err)
         end
         if res.status ~= 200 then
-            return nil, "OPDS feed returned HTTP " .. tostring(res.status)
+            local status = res.status
+            res = nil
+            return nil, "OPDS feed returned HTTP " .. tostring(status)
         end
         local foundHref, foundExt = extractOpdsAcquisitionFromFeed(res.body, bookId, format)
+        res = nil
+        collectgarbage("step", 32)
         if not foundHref then
             return nil, "Could not find acquisition link for OPDS book_id " .. bookId
         end
@@ -368,27 +361,80 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
     return nil, "Unsupported source: " .. tostring(source)
 end
 
+local function resolveStandardEbooksHtmlFallback(bookId, http_client)
+    if not http_client then
+        return nil
+    end
+    local pageRes = http_client.request({
+        url = "https://standardebooks.org/ebooks/" .. bookId,
+        method = "GET",
+        headers = { ["Accept"] = "text/html" },
+        timeout = 20,
+        max_bytes = 256 * 1024,
+    })
+    local candidate = nil
+    if pageRes and pageRes.status == 200 and pageRes.body then
+        local href = pageRes.body:match('href="(/ebooks/[^"]+%.epub[^"]*)"')
+        if href then
+            local resolved = http_mod.resolveUrl("https://standardebooks.org/ebooks/" .. bookId, http_mod.xmlUnescape(href))
+            if resolved and http_mod.splitOrigin(resolved) == "https://standardebooks.org" then
+                candidate = {
+                    url = resolved,
+                    ext = "epub",
+                    headers = {},
+                }
+            end
+        end
+    end
+    pageRes = nil
+    collectgarbage("step", 16)
+    return candidate
+end
+
 local function ensureDir(dir)
     if not dir or dir == "" then
         return false, "Download directory is empty"
     end
+    local cleanDir = dir
+    if #cleanDir > 1 then
+        cleanDir = cleanDir:gsub("/+$", "")
+    end
+    if cleanDir == "" then
+        cleanDir = "/"
+    end
+
     local okLfs, lfs = pcall(require, "lfs")
     if okLfs and lfs then
-        local attr = lfs.attributes(dir)
-        if attr and attr.mode == "directory" then
+        if lfs.attributes(cleanDir, "mode") == "directory" then
             return true
         end
-        local ok = lfs.mkdir(dir)
-        if ok then return true end
+        local current = cleanDir:sub(1, 1) == "/" and "/" or ""
+        for seg in cleanDir:gmatch("[^/]+") do
+            if current == "" or current == "/" then
+                current = current .. seg
+            else
+                current = current .. "/" .. seg
+            end
+            if lfs.attributes(current, "mode") ~= "directory" then
+                lfs.mkdir(current)
+            end
+        end
+        if lfs.attributes(cleanDir, "mode") == "directory" then
+            return true
+        end
+        return false, "Could not create download directory: " .. dir
     end
-    -- Fallback mkdir -p (quoted safely against single quotes)
-    local safe = dir:gsub("'", "'\\''")
+
+    -- Fallback only when LuaFileSystem (lfs) is unavailable (e.g., standalone CLI tests)
+    local safe = cleanDir:gsub("'", "'\\''")
     local res = os.execute("mkdir -p '" .. safe .. "'")
     if res == 0 or res == true then
         return true
     end
     return false, "Could not create download directory: " .. dir
 end
+
+M.ensureDir = ensureDir
 
 local function looksLikeHtmlFile(path)
     local f = io.open(path, "rb")
@@ -414,7 +460,7 @@ function M.downloadItem(item, download_dir, catalogs, http_client)
     local cleanDir = download_dir:gsub("/+$", "")
     local lastErr = "All download candidates failed"
 
-    for _, cand in ipairs(candidates) do
+    local function tryCandidate(cand)
         local filename = M.sanitizeFilename(item.author, item.title, item.book_id, cand.ext)
         local targetPath = cleanDir .. "/" .. filename
         local partPath = targetPath .. ".part"
@@ -438,33 +484,64 @@ function M.downloadItem(item, download_dir, catalogs, http_client)
             os.remove(partPath)
             lastErr = tostring(dlErr or "download failed")
         end
+        return false, nil
+    end
+
+    for _, cand in ipairs(candidates) do
+        local ok, savedPath = tryCandidate(cand)
+        if ok then
+            return true, savedPath
+        end
+    end
+
+    -- Lazy fallback for Standard Ebooks: only scrape the HTML page if direct EPUB URLs fail
+    if item.source == "standard_ebooks" then
+        local fallbackCand = resolveStandardEbooksHtmlFallback(item.book_id, client)
+        if fallbackCand then
+            local ok, savedPath = tryCandidate(fallbackCand)
+            if ok then
+                return true, savedPath
+            end
+        end
     end
 
     return false, lastErr
 end
 
 function M.syncPendingQueue(cfg, download_dir, api_client, http_client, progress_cb)
-    local catalogs = {}
-    local fetchedCats = api_client.listCatalogs(cfg, http_client)
-    if type(fetchedCats) == "table" then
-        catalogs = fetchedCats
-    end
-
     local items, listErr = api_client.listQueue(cfg, "pending", http_client)
     if not items then
         return nil, listErr or "Failed to fetch pending queue"
     end
 
+    local total = #items
+    local needsCatalogs = false
+    for idx = 1, total do
+        if items[idx] and items[idx].source == "opds" then
+            needsCatalogs = true
+            break
+        end
+    end
+
+    local catalogs = {}
+    if needsCatalogs then
+        local fetchedCats = api_client.listCatalogs(cfg, http_client)
+        if type(fetchedCats) == "table" then
+            catalogs = fetchedCats
+        end
+    end
+
     local summary = {
-        total = #items,
+        total = total,
         downloaded = 0,
         failed = 0,
         results = {},
     }
 
-    for idx, item in ipairs(items) do
+    for idx = 1, total do
+        local item = items[idx]
         if progress_cb then
-            progress_cb(idx, #items, item)
+            progress_cb(idx, total, item)
         end
         pcall(api_client.updateItem, cfg, item.queue_id, { status = "downloading" }, http_client)
 
@@ -483,20 +560,26 @@ function M.syncPendingQueue(cfg, download_dir, api_client, http_client, progress
                 error_message = "",
             }, http_client)
         else
+            local errMsg = tostring(pathOrErr):sub(1, 200)
             summary.failed = summary.failed + 1
             summary.results[#summary.results + 1] = {
                 queue_id = item.queue_id,
                 title = item.title,
                 status = "failed",
-                error_message = tostring(pathOrErr),
+                error_message = errMsg,
             }
             pcall(api_client.updateItem, cfg, item.queue_id, {
                 status = "failed",
-                error_message = tostring(pathOrErr),
+                error_message = errMsg,
             }, http_client)
         end
+        items[idx] = nil
+        collectgarbage("collect")
     end
 
+    catalogs = nil
+    items = nil
+    collectgarbage("collect")
     return summary, nil
 end
 

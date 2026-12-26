@@ -36,14 +36,17 @@ function M.health(cfg, http_client)
         method = "GET",
         headers = { ["Accept"] = "application/json" },
         timeout = 15,
+        max_bytes = 256 * 1024,
     })
     if not res then
         return false, nil, err
     end
     if res.status ~= 200 then
+        res.body = nil
         return false, nil, "Relay returned HTTP " .. tostring(res.status)
     end
     local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    res.body = nil
     if not ok then
         return false, nil, "Invalid JSON from relay /health"
     end
@@ -66,14 +69,18 @@ function M.listQueue(cfg, status, http_client)
         method = "GET",
         headers = buildAuthHeaders(cfg, false),
         timeout = 20,
+        max_bytes = 512 * 1024,
     })
     if not res then
         return nil, err
     end
     if res.status ~= 200 then
-        return nil, "Relay returned HTTP " .. tostring(res.status) .. ": " .. tostring(res.body or "")
+        local snippet = tostring(res.body or ""):sub(1, 200)
+        res.body = nil
+        return nil, "Relay returned HTTP " .. tostring(res.status) .. ": " .. snippet
     end
     local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    res.body = nil
     if not ok or type(decoded) ~= "table" then
         return nil, "Invalid JSON from relay queue"
     end
@@ -92,14 +99,18 @@ function M.updateItem(cfg, queue_id, patch, http_client)
         headers = buildAuthHeaders(cfg, true),
         body = http_mod.jsonEncode(patch or {}),
         timeout = 20,
+        max_bytes = 256 * 1024,
     })
     if not res then
         return nil, err
     end
     if res.status ~= 200 then
-        return nil, "Relay returned HTTP " .. tostring(res.status) .. ": " .. tostring(res.body or "")
+        local snippet = tostring(res.body or ""):sub(1, 200)
+        res.body = nil
+        return nil, "Relay returned HTTP " .. tostring(res.status) .. ": " .. snippet
     end
     local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    res.body = nil
     if not ok or type(decoded) ~= "table" then
         return nil, "Invalid JSON from relay PATCH"
     end
@@ -119,14 +130,17 @@ function M.listCatalogs(cfg, http_client)
         method = "GET",
         headers = buildAuthHeaders(cfg, false),
         timeout = 20,
+        max_bytes = 256 * 1024,
     })
     if not res then
         return nil, err
     end
     if res.status ~= 200 then
+        res.body = nil
         return nil, "Relay returned HTTP " .. tostring(res.status)
     end
     local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    res.body = nil
     if not ok or type(decoded) ~= "table" then
         return nil, "Invalid JSON from relay catalogs"
     end
@@ -155,6 +169,7 @@ function M.claimPairCode(cfg, code, device_label, http_client)
             device_label = device_label or "kindle",
         }),
         timeout = 20,
+        max_bytes = 256 * 1024,
     })
     if not res then
         return nil, err
@@ -162,12 +177,14 @@ function M.claimPairCode(cfg, code, device_label, http_client)
     if res.status ~= 200 then
         local msg = "Relay returned HTTP " .. tostring(res.status)
         local okErr, parsedErr = pcall(http_mod.jsonDecode, res.body or "{}")
+        res.body = nil
         if okErr and type(parsedErr) == "table" and parsedErr.error then
             msg = tostring(parsedErr.error)
         end
         return nil, msg
     end
     local ok, decoded = pcall(http_mod.jsonDecode, res.body or "{}")
+    res.body = nil
     if not ok or type(decoded) ~= "table" or not decoded.sync_key then
         return nil, "Invalid pairing response from relay"
     end

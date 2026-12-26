@@ -303,6 +303,361 @@ test("claimPairCode validates 6 digits, strips spaces, and handles relay errors"
     assertTrue(tostring(expErr):find("expired") ~= nil)
 end)
 
+test("http client rejects buffered responses exceeding max_bytes memory limit", function()
+    local bigClient = http_mod.newClient({
+        request_fn = function()
+            return {
+                status = 200,
+                headers = { ["content-type"] = "application/json" },
+                body = string.rep("x", 1024),
+            }
+        end,
+    })
+    local res, err = bigClient.request({
+        url = "https://example.org/huge.json",
+        method = "GET",
+        max_bytes = 512,
+    })
+    assertTrue(res == nil)
+    assertTrue(tostring(err):find("memory limit", 1, true) ~= nil, "unexpected error: " .. tostring(err))
+end)
+
+test("optimized fallback JSON parser handles escapes, unicode, empty strings, and 50KB payload", function()
+    local longText = string.rep("Hello world! ", 4000) -- ~52 KB
+    local raw = '{"empty":"","escaped":"line1\\nline2\\t\\"quoted\\"\\\\slash","unicode":"caf\\u00e9","large":"' .. longText .. '"}'
+    local decoded = http_mod.jsonDecode(raw)
+    assertEqual(decoded.empty, "")
+    assertEqual(decoded.escaped, 'line1\nline2\t"quoted"\\slash')
+    assertEqual(decoded.unicode, "caf\195\169")
+    assertEqual(#decoded.large, #longText)
+end)
+
+test("ensureDir creates nested directories recursively and avoids os.execute when lfs is present", function()
+    local tmpDir = makeTempDir()
+    local nested = tmpDir .. "/nested/a/b"
+    local ok, err = resolver.ensureDir(nested)
+    assertTrue(ok, "ensureDir failed: " .. tostring(err))
+    local check = assert(io.popen("test -d '" .. nested .. "' && echo OK"))
+    assertEqual(check:read("*l"), "OK")
+    check:close()
+    os.execute("rm -rf '" .. tmpDir .. "'")
+
+    -- Test pure-Lua recursive lfs branch without invoking os.execute
+    local savedLfs = package.loaded["lfs"]
+    local savedExec = os.execute
+    local created = {}
+    local dirs = { ["/mnt"] = true, ["/mnt/us"] = true }
+    local execCalled = false
+
+    package.loaded["lfs"] = {
+        attributes = function(p, mode)
+            if dirs[p] then
+                if mode == "mode" then return "directory" end
+                return { mode = "directory" }
+            end
+            return nil
+        end,
+        mkdir = function(p)
+            dirs[p] = true
+            created[#created + 1] = p
+            return true
+        end,
+    }
+    os.execute = function(...)
+        execCalled = true
+        return savedExec(...)
+    end
+
+    local lfsOk, lfsErr = resolver.ensureDir("/mnt/us/documents/Kompanion/")
+    package.loaded["lfs"] = savedLfs
+    os.execute = savedExec
+
+    assertTrue(lfsOk, "mocked lfs ensureDir failed: " .. tostring(lfsErr))
+    assertFalse(execCalled, "ensureDir should not call os.execute when lfs is available")
+    assertEqual(created[1], "/mnt/us/documents")
+    assertEqual(created[2], "/mnt/us/documents/Kompanion")
+end)
+
+test("standard_ebooks HTML fallback is lazy (only fetched when direct EPUB URLs fail)", function()
+    local tmpDir = makeTempDir()
+    local seenDirect = {}
+    local directOkClient = http_mod.newClient({
+        request_fn = function(req)
+            seenDirect[#seenDirect + 1] = req.url
+            return { status = 200, headers = { ["content-type"] = "application/epub+zip" }, body = "PK\003\004SEEPUB" }
+        end,
+    })
+    local ok1, saved1 = resolver.downloadItem({
+        source = "standard_ebooks",
+        book_id = "jane-austen/pride-and-prejudice",
+        title = "Pride and Prejudice",
+        author = "Jane Austen",
+        format = "epub",
+    }, tmpDir, {}, directOkClient)
+    assertTrue(ok1, "direct SE download failed: " .. tostring(saved1))
+    assertEqual(#seenDirect, 1, "HTML page must NOT be fetched when direct EPUB succeeds")
+
+    local seenFallback = {}
+    local fallbackClient = http_mod.newClient({
+        request_fn = function(req)
+            seenFallback[#seenFallback + 1] = req.url
+            if req.url:find("/downloads/jane-austen_pride-and-prejudice.epub", 1, true) then
+                return { status = 404, headers = {}, body = "Not found" }
+            end
+            if req.url == "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice" then
+                return {
+                    status = 200,
+                    headers = { ["content-type"] = "text/html" },
+                    body = '<a href="/ebooks/jane-austen/pride-and-prejudice/downloads/alt_edition.epub?source=download">EPUB</a>',
+                }
+            end
+            if req.url:find("alt_edition%.epub") then
+                return { status = 200, headers = { ["content-type"] = "application/epub+zip" }, body = "PK\003\004ALTSE" }
+            end
+            return { status = 404, headers = {}, body = "Not found" }
+        end,
+    })
+    local ok2, saved2 = resolver.downloadItem({
+        source = "standard_ebooks",
+        book_id = "jane-austen/pride-and-prejudice",
+        title = "Pride and Prejudice",
+        author = "Jane Austen",
+        format = "epub",
+    }, tmpDir, {}, fallbackClient)
+    assertTrue(ok2, "fallback SE download failed: " .. tostring(saved2))
+    assertEqual(#seenFallback, 4)
+    assertEqual(seenFallback[3], "https://standardebooks.org/ebooks/jane-austen/pride-and-prejudice")
+    assertEqual(readFile(saved2), "PK\003\004ALTSE")
+    os.execute("rm -rf '" .. tmpDir .. "'")
+end)
+
+test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeCall, queue cap, and heap < 2MB", function()
+    local stubNames = {
+        "datastorage",
+        "luasettings",
+        "gettext",
+        "ui/widget/container/widgetcontainer",
+        "ui/uimanager",
+        "ui/widget/inputdialog",
+        "ui/widget/infomessage",
+        "ui/widget/menu",
+        "ui/network/manager",
+        "ui/event",
+        "apps/reader/readerui",
+        "kompanion_http",
+        "kompanion_api",
+        "kompanion_resolver",
+        "main",
+    }
+    local savedLoaded = {}
+    for _, name in ipairs(stubNames) do
+        savedLoaded[name] = package.loaded[name]
+    end
+
+    local function restoreLoaded()
+        for _, name in ipairs(stubNames) do
+            package.loaded[name] = savedLoaded[name]
+        end
+    end
+
+    local runOk, runErr = pcall(function()
+        local settingsStore = {}
+        local shownWidgets = {}
+        local closedWidgets = {}
+        local lastInputDialog = nil
+        local lastMenu = nil
+        local pairClaimCalls = 0
+        local lastClaimBody = nil
+        local queueItems = {}
+        for i = 1, 60 do
+            queueItems[#queueItems + 1] = {
+                queue_id = "q-" .. i,
+                source = "gutenberg",
+                book_id = tostring(1000 + i),
+                title = "Book " .. i,
+                author = "Author " .. i,
+                status = "pending",
+                format = "epub",
+                extra_unused = string.rep("Z", 1024),
+            }
+        end
+
+        package.loaded["datastorage"] = {
+            getSettingsDir = function() return "/tmp" end,
+            getFullDataDir = function() return "/tmp" end,
+        }
+        package.loaded["luasettings"] = {
+            open = function()
+                return {
+                    readSetting = function(_, k) return settingsStore[k] end,
+                    saveSetting = function(_, k, v) settingsStore[k] = v end,
+                    flush = function() end,
+                }
+            end,
+        }
+        package.loaded["gettext"] = function(s) return s end
+        package.loaded["ui/widget/container/widgetcontainer"] = {
+            extend = function(base, o)
+                o = o or {}
+                setmetatable(o, { __index = base })
+                return o
+            end,
+            new = function(cls, o)
+                o = o or {}
+                setmetatable(o, { __index = cls })
+                return o
+            end,
+        }
+        package.loaded["ui/uimanager"] = {
+            show = function(_, w) shownWidgets[#shownWidgets + 1] = w end,
+            close = function(_, w) closedWidgets[#closedWidgets + 1] = w end,
+            forceRePaint = function() end,
+            broadcastEvent = function() end,
+        }
+        package.loaded["ui/widget/inputdialog"] = {
+            new = function(_, opts)
+                local dlg = {
+                    title = opts.title,
+                    description = opts.description,
+                    input_type = opts.input_type,
+                    input_hint = opts.input_hint,
+                    buttons = opts.buttons,
+                    _text = opts.input or "",
+                    getInputText = function(self) return self._text end,
+                    onShowKeyboard = function(self) self._keyboard_shown = true end,
+                }
+                lastInputDialog = dlg
+                return dlg
+            end,
+        }
+        package.loaded["ui/widget/infomessage"] = {
+            new = function(_, opts)
+                return { kind = "InfoMessage", text = opts.text, timeout = opts.timeout }
+            end,
+        }
+        package.loaded["ui/widget/menu"] = {
+            new = function(_, opts)
+                lastMenu = opts
+                return opts
+            end,
+        }
+        package.loaded["ui/network/manager"] = {
+            runWhenOnline = function(_, fn) fn() end,
+        }
+        package.loaded["ui/event"] = {
+            new = function(_, name) return { name = name } end,
+        }
+        package.loaded["apps/reader/readerui"] = {
+            showReader = function() end,
+        }
+
+        local fakeHttpMod = {}
+        for k, v in pairs(http_mod) do fakeHttpMod[k] = v end
+        fakeHttpMod.newClient = function()
+            return http_mod.newClient({
+                request_fn = function(req)
+                    if req.url:find("/api/v1/pair/claim", 1, true) then
+                        pairClaimCalls = pairClaimCalls + 1
+                        lastClaimBody = http_mod.jsonDecode(req.body or "{}")
+                        return {
+                            status = 200,
+                            headers = { ["content-type"] = "application/json" },
+                            body = http_mod.jsonEncode({ sync_key = "kmp_ui_test_999", device_id = "kindle-ui-1" }),
+                        }
+                    elseif req.url:find("/api/v1/queue", 1, true) then
+                        return {
+                            status = 200,
+                            headers = { ["content-type"] = "application/json" },
+                            body = http_mod.jsonEncode({ items = queueItems }),
+                        }
+                    end
+                    return { status = 404, headers = {}, body = "not found" }
+                end,
+            })
+        end
+        package.loaded["kompanion_http"] = fakeHttpMod
+        package.loaded["kompanion_api"] = nil
+        package.loaded["kompanion_resolver"] = nil
+
+        local Kompanion = dofile(pluginDir .. "/main.lua")
+        local registered = false
+        local plugin = Kompanion:new{
+            ui = {
+                menu = {
+                    registerToMainMenu = function() registered = true end,
+                },
+            },
+        }
+        plugin:init()
+        assertTrue(registered, "plugin must register to main menu")
+        assertTrue(plugin.http_client == nil, "http_client must not be eagerly created at boot")
+
+        local menuItems = {}
+        plugin:addToMainMenu(menuItems)
+        local sub = menuItems.kompanion.sub_item_table
+        local linkEntry = nil
+        local queueEntry = nil
+        for _, entry in ipairs(sub) do
+            if entry.text == "Link Kindle (6-digit code)" then linkEntry = entry end
+            if entry.text == "View queue" then queueEntry = entry end
+        end
+        assertTrue(linkEntry ~= nil, "missing Link Kindle menu entry")
+        assertTrue(queueEntry ~= nil, "missing View queue menu entry")
+
+        -- 1. Invalid code must show error without network call
+        linkEntry.callback()
+        assertTrue(lastInputDialog ~= nil, "InputDialog should open")
+        assertEqual(lastInputDialog.input_type, "number")
+        assertTrue(lastInputDialog._keyboard_shown == true, "onShowKeyboard should be called")
+        lastInputDialog._text = "12ab"
+        lastInputDialog.buttons[1][2].callback()
+        assertEqual(pairClaimCalls, 0, "invalid code must not hit relay")
+        local invalidMsg = shownWidgets[#shownWidgets]
+        assertTrue(invalidMsg and invalidMsg.text and invalidMsg.text:find("6%-digit") ~= nil)
+
+        -- 2. Valid code with space should claim sync_key and save settings
+        linkEntry.callback()
+        lastInputDialog._text = "482 917"
+        lastInputDialog.buttons[1][2].callback()
+        assertEqual(pairClaimCalls, 1)
+        assertEqual(lastClaimBody.code, "482917")
+        assertEqual(settingsStore.api_token, "kmp_ui_test_999")
+        assertEqual(settingsStore.device_id, "kindle-ui-1")
+        local linkedMsg = shownWidgets[#shownWidgets]
+        assertTrue(linkedMsg and linkedMsg.text and linkedMsg.text:find("Kindle linked!", 1, true) ~= nil)
+
+        -- 3. safeCall catches thrown errors instead of crashing KOReader
+        plugin:safeCall(function() error("boom test") end)
+        local errMsg = shownWidgets[#shownWidgets]
+        assertTrue(errMsg and errMsg.text and errMsg.text:find("boom test", 1, true) ~= nil)
+
+        -- 4. Queue menu caps 60 items at 50 and clears entries on close_callback
+        queueEntry.callback()
+        assertTrue(lastMenu ~= nil, "Menu should open")
+        assertEqual(#lastMenu.item_table, 50, "queue menu must cap rendered items at 50")
+        assertTrue(lastMenu.title:find("50/60", 1, true) ~= nil)
+        lastMenu.close_callback()
+        assertEqual(#lastMenu.item_table, 0, "close_callback must clear menu entries")
+
+        -- 5. LuaJIT heap memory check (< 2 MB, far below 15 MB Kindle RAM target)
+        queueItems = nil
+        shownWidgets = nil
+        closedWidgets = nil
+        lastInputDialog = nil
+        lastMenu = nil
+        collectgarbage("collect")
+        collectgarbage("collect")
+        local heapKb = collectgarbage("count")
+        print(string.format("INFO: LuaJIT heap after UI + link + queue cycle: %.1f KB", heapKb))
+        assertTrue(heapKb < 2048, string.format("LuaJIT heap too high: %.1f KB (limit 2048 KB)", heapKb))
+    end)
+
+    restoreLoaded()
+    if not runOk then
+        error(runErr)
+    end
+end)
+
 print(string.format("\nKompanion Lua tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
     os.exit(1)

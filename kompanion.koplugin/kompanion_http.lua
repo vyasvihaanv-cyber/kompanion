@@ -178,14 +178,33 @@ local function fallbackJsonDecode(str)
 
     local function parseString()
         pos = pos + 1 -- skip opening quote
-        local parts = {}
+        local startPos = pos
+        local parts = nil
         while pos <= len do
-            local ch = string.sub(str, pos, pos)
+            local specialPos = string.find(str, '["\\]', pos)
+            if not specialPos then
+                error("Unterminated JSON string")
+            end
+            local ch = string.sub(str, specialPos, specialPos)
             if ch == '"' then
-                pos = pos + 1
+                if not parts then
+                    local out = string.sub(str, startPos, specialPos - 1)
+                    pos = specialPos + 1
+                    return out
+                end
+                if specialPos > pos then
+                    parts[#parts + 1] = string.sub(str, pos, specialPos - 1)
+                end
+                pos = specialPos + 1
                 return table.concat(parts)
-            elseif ch == "\\" then
-                pos = pos + 1
+            else
+                if not parts then
+                    parts = {}
+                end
+                if specialPos > pos then
+                    parts[#parts + 1] = string.sub(str, pos, specialPos - 1)
+                end
+                pos = specialPos + 1
                 local esc = string.sub(str, pos, pos)
                 pos = pos + 1
                 if esc == '"' or esc == "\\" or esc == "/" then
@@ -209,9 +228,6 @@ local function fallbackJsonDecode(str)
                 else
                     error("Invalid escape sequence \\" .. esc)
                 end
-            else
-                parts[#parts + 1] = ch
-                pos = pos + 1
             end
         end
         error("Unterminated JSON string")
@@ -310,18 +326,32 @@ local function fallbackJsonDecode(str)
     return res
 end
 
-local koreader_json_ok, koreader_json = pcall(require, "json")
+local koreader_json_checked = false
+local koreader_json = nil
+
+local function getKoreaderJson()
+    if not koreader_json_checked then
+        koreader_json_checked = true
+        local ok, mod = pcall(require, "json")
+        if ok and mod then
+            koreader_json = mod
+        end
+    end
+    return koreader_json
+end
 
 function M.jsonEncode(val)
-    if koreader_json_ok and koreader_json and koreader_json.encode then
-        return koreader_json.encode(val)
+    local kj = getKoreaderJson()
+    if kj and kj.encode then
+        return kj.encode(val)
     end
     return fallbackJsonEncode(val)
 end
 
 function M.jsonDecode(str)
-    if koreader_json_ok and koreader_json and koreader_json.decode then
-        return koreader_json.decode(str)
+    local kj = getKoreaderJson()
+    if kj and kj.decode then
+        return kj.decode(str)
     end
     return fallbackJsonDecode(str)
 end
@@ -372,17 +402,29 @@ local function isRedirect(code)
     return code == 301 or code == 302 or code == 303 or code == 307 or code == 308
 end
 
+local DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024
+
 function M.newClient(opts)
     opts = opts or {}
-    local userAgent = opts.user_agent or "Kompanion-KOReader/1.0"
+    local userAgent = opts.user_agent or "Kompanion-KOReader/1.2.1"
     local maxRedirects = opts.max_redirects or 5
     local customRequestFn = opts.request_fn
 
     local client = {}
 
     local function performSingleRequest(reqOpts)
+        local maxBytes = reqOpts.max_bytes or DEFAULT_MAX_RESPONSE_BYTES
+
         if customRequestFn then
-            return customRequestFn(reqOpts)
+            local res, err = customRequestFn(reqOpts)
+            if not res then
+                return nil, err
+            end
+            if not reqOpts.sink and type(res.body) == "string" and #res.body > maxBytes then
+                res.body = nil
+                return nil, "Response exceeded memory limit (" .. tostring(maxBytes) .. " bytes)"
+            end
+            return res, nil
         end
 
         local okHttp, socketHttp = pcall(require, "socket.http")
@@ -414,7 +456,20 @@ function M.newClient(opts)
         local sink = reqOpts.sink
         if not sink then
             responseChunks = {}
-            sink = ltn12.sink.table(responseChunks)
+            local totalBytes = 0
+            sink = function(chunk, err)
+                if chunk then
+                    totalBytes = totalBytes + #chunk
+                    if totalBytes > maxBytes then
+                        responseChunks = nil
+                        return nil, "Response exceeded memory limit (" .. tostring(maxBytes) .. " bytes)"
+                    end
+                    responseChunks[#responseChunks + 1] = chunk
+                elseif err then
+                    return nil, err
+                end
+                return 1
+            end
         end
 
         if transport.TIMEOUT == nil and socketHttp.TIMEOUT then
@@ -432,10 +487,12 @@ function M.newClient(opts)
         })
 
         if not ok then
+            responseChunks = nil
             return nil, tostring(code or "network error")
         end
 
         local bodyStr = responseChunks and table.concat(responseChunks) or nil
+        responseChunks = nil
         return {
             status = tonumber(code) or 0,
             headers = normalizeHeaders(respHeaders),
@@ -468,6 +525,7 @@ function M.newClient(opts)
                 body = currentBody,
                 sink = activeSink,
                 timeout = reqOpts.timeout,
+                max_bytes = reqOpts.max_bytes,
             })
             if not res then
                 return nil, err
@@ -522,6 +580,7 @@ function M.newClient(opts)
             sinkFactory = function()
                 closeCurrent()
                 bytesWritten = 0
+                local sinceFlush = 0
                 local f, openErr = io.open(targetPath, "wb")
                 if not f then
                     return function() return nil, "Failed to open output file: " .. tostring(openErr) end
@@ -529,9 +588,16 @@ function M.newClient(opts)
                 currentFile = f
                 return function(chunk, err)
                     if chunk then
-                        bytesWritten = bytesWritten + #chunk
+                        local chunkLen = #chunk
+                        bytesWritten = bytesWritten + chunkLen
+                        sinceFlush = sinceFlush + chunkLen
                         local wOk, wErr = f:write(chunk)
                         if not wOk then return nil, wErr end
+                        if sinceFlush >= 65536 then
+                            f:flush()
+                            collectgarbage("step", 8)
+                            sinceFlush = 0
+                        end
                     elseif err then
                         return nil, err
                     end
@@ -552,12 +618,14 @@ function M.newClient(opts)
         if not res then
             closeCurrent()
             os.remove(targetPath)
+            collectgarbage("step", 16)
             return false, nil, reqErr
         end
 
         if not useStream then
             local f, openErr = io.open(targetPath, "wb")
             if not f then
+                res.body = nil
                 return false, nil, "Failed to open output file: " .. tostring(openErr)
             end
             if res.body then
@@ -568,6 +636,9 @@ function M.newClient(opts)
         else
             closeCurrent()
         end
+
+        res.body = nil
+        collectgarbage("step", 16)
 
         if res.status ~= 200 then
             os.remove(targetPath)
