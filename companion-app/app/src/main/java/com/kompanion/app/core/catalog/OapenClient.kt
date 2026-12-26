@@ -38,7 +38,7 @@ class OapenClient(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "Kompanion-Android/1.3")
+            .header("User-Agent", "Kompanion-Android/1.4")
             .header("Accept", "application/json")
             .build()
 

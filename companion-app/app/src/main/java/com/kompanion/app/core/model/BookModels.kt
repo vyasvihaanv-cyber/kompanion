@@ -3,13 +3,15 @@ package com.kompanion.app.core.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-enum class BookSource(val wireValue: String, val label: String) {
+enum class BookSource(val wireValue: String, val label: String, val searchable: Boolean = true) {
     GUTENBERG("gutenberg", "Gutenberg"),
     STANDARD_EBOOKS("standard_ebooks", "Standard Ebooks"),
     INTERNET_ARCHIVE("internet_archive", "Open Library"),
     WIKISOURCE("wikisource", "Wikisource"),
     OAPEN("oapen", "OAPEN"),
-    OPDS("opds", "OPDS");
+    OPDS("opds", "OPDS"),
+    // Pasted/shared direct download link; the Kindle detects the real file type.
+    URL("url", "Direct link", searchable = false);
 
     companion object {
         fun fromWire(value: String): BookSource =

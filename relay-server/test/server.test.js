@@ -47,7 +47,7 @@ async function req(baseUrl, pathname, { method = 'GET', token = null, body, head
   return { status: res.status, json };
 }
 
-test('health endpoint is unauthenticated and reports v1.3.0 metadata', async () => {
+test('health endpoint is unauthenticated and reports v1.4.0 metadata', async () => {
   const tmp = makeTempStore();
   const srv = await startTestServer(tmp.file);
   try {
@@ -55,7 +55,7 @@ test('health endpoint is unauthenticated and reports v1.3.0 metadata', async () 
     assert.equal(status, 200);
     assert.equal(json.ok, true);
     assert.equal(json.service, 'kompanion-relay');
-    assert.equal(json.version, '1.3.0');
+    assert.equal(json.version, '1.4.0');
   } finally {
     await srv.close();
     fs.rmSync(tmp.dir, { recursive: true, force: true });
@@ -237,4 +237,25 @@ test('wikisource and oapen sources validate strict ID formats', () => {
   assert.match(validateQueueInput({ source: 'oapen', book_id: '../etc/passwd', title: 'x' }).error, /traversal|OAPEN/);
   assert.match(validateQueueInput({ source: 'oapen', book_id: '12345', title: 'x' }).error, /OAPEN/);
   assert.match(validateQueueInput({ source: 'zlib', book_id: '1', title: 'x' }).error, /Unsupported source/);
+});
+
+test('url source accepts direct http(s) links and rejects unsafe ones', () => {
+  const long = 'https://books.example.org/files/' + 'a'.repeat(900) + '.epub?token=abc%20def';
+  const ok = validateQueueInput({ source: 'url', book_id: long, title: 'Linked Book', format: 'epub' });
+  assert.equal(ok.error, undefined);
+  assert.equal(ok.value.book_id, long);
+  assert.equal(validateQueueInput({ source: 'url', book_id: 'http://192.168.1.5:8080/a.pdf', title: 'x', format: 'pdf' }).error, undefined);
+
+  assert.match(validateQueueInput({ source: 'url', book_id: 'ftp://example.org/a.epub', title: 'x' }).error, /Direct link/);
+  assert.match(validateQueueInput({ source: 'url', book_id: 'file:///etc/passwd', title: 'x' }).error, /Direct link/);
+  assert.match(validateQueueInput({ source: 'url', book_id: 'https://user:pw@example.org/a.epub', title: 'x' }).error, /Direct link/);
+  assert.match(validateQueueInput({ source: 'url', book_id: 'https://example.org/a b.epub', title: 'x' }).error, /Direct link/);
+  assert.match(validateQueueInput({ source: 'url', book_id: 'https://example.org/' + 'a'.repeat(2100), title: 'x' }).error, /Direct link/);
+  assert.match(validateQueueInput({ source: 'url', book_id: 'not a url', title: 'x' }).error, /Direct link/);
+
+  // Normalized so the stored doc also passes firestore.rules (portal Re-queue).
+  assert.equal(validateQueueInput({ source: 'url', book_id: 'HTTPS://Example.ORG/A.epub', title: 'x' }).value.book_id, 'https://example.org/A.epub');
+  assert.equal(validateQueueInput({ source: 'url', book_id: 'http://@example.org/a.pdf', title: 'x' }).value.book_id, 'http://example.org/a.pdf');
+  assert.equal(validateQueueInput({ source: 'url', book_id: 'https://example.org?x=1', title: 'x' }).value.book_id, 'https://example.org/?x=1');
+  assert.equal(validateQueueInput({ source: 'url', book_id: 'https://example.org/a.epub', title: 'x', catalog_id: 'abc' }).value.catalog_id, null);
 });

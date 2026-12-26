@@ -8,6 +8,7 @@ export const ALLOWED_SOURCES = new Set([
   'internet_archive',
   'wikisource',
   'oapen',
+  'url',
   'opds',
 ]);
 
@@ -30,6 +31,31 @@ const WIKISOURCE_ID_RE = /^[a-z][a-z-]{1,11}:[^\s#<>[\]{}|]+$/;
 // OAPEN: DSpace bitstream UUID of the open-access PDF/EPUB file
 const OAPEN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+// Direct download links: plain http(s) URLs only, no embedded credentials.
+export const MAX_URL_BOOK_ID = 2048;
+
+// Must stay in sync with the book_id regex in firestore.rules.
+const RULES_URL_RE = /^https?:\/\/[^\s/@]+(\/[^\s]*)?$/;
+
+// Returns the normalized URL string, or null if the link is not acceptable.
+export function validateDirectUrl(raw) {
+  if (typeof raw !== 'string' || !raw || raw.length > MAX_URL_BOOK_ID || /\s/.test(raw) || CONTROL_CHAR_RE.test(raw)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (!parsed.hostname || parsed.username || parsed.password) return null;
+  const href = parsed.href;
+  if (href.length > MAX_URL_BOOK_ID || /\s/.test(href) || CONTROL_CHAR_RE.test(href) || !RULES_URL_RE.test(href)) {
+    return null;
+  }
+  return href;
+}
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const PAIR_CODE_RE = /^\d{6}$/;
 
@@ -96,12 +122,20 @@ export function validateQueueInput(body) {
     return { error: `Unsupported source "${source}". Allowed: ${Array.from(ALLOWED_SOURCES).join(', ')}.` };
   }
 
-  const bookId = typeof body.book_id === 'string' ? body.book_id.trim() : '';
-  if (!bookId || bookId.length > 256) {
-    return { error: 'book_id must be a non-empty string up to 256 characters.' };
-  }
-  if (CONTROL_CHAR_RE.test(bookId) || hasDotDotSegment(bookId)) {
-    return { error: 'book_id contains invalid characters or path traversal.' };
+  let bookId = typeof body.book_id === 'string' ? body.book_id.trim() : '';
+  if (source === 'url') {
+    const normalized = validateDirectUrl(bookId);
+    if (!normalized) {
+      return { error: `Direct link must be an http(s) URL up to ${MAX_URL_BOOK_ID} characters without spaces or credentials.` };
+    }
+    bookId = normalized;
+  } else {
+    if (!bookId || bookId.length > 256) {
+      return { error: 'book_id must be a non-empty string up to 256 characters.' };
+    }
+    if (CONTROL_CHAR_RE.test(bookId) || hasDotDotSegment(bookId)) {
+      return { error: 'book_id contains invalid characters or path traversal.' };
+    }
   }
 
   if (source === 'gutenberg' && !GUTENBERG_ID_RE.test(bookId)) {
@@ -151,8 +185,6 @@ export function validateQueueInput(body) {
       }
       acquisitionPath = acq;
     }
-  } else if (body.catalog_id !== undefined && body.catalog_id !== null && String(body.catalog_id).trim() !== '') {
-    catalogId = String(body.catalog_id).trim().slice(0, 128);
   }
 
   return {

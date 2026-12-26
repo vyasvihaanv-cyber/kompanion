@@ -46,7 +46,7 @@ class WikisourceClient(
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "Kompanion-Android/1.3 (https://github.com/vyasvihaanv-cyber/kompanion)")
+            .header("User-Agent", "Kompanion-Android/1.4 (https://github.com/vyasvihaanv-cyber/kompanion)")
             .header("Accept", "application/json")
             .build()
 

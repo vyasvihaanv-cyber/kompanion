@@ -1,5 +1,6 @@
 package com.kompanion.app
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -34,10 +35,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.activity.viewModels
 import com.kompanion.app.ui.KompanionViewModel
 import com.kompanion.app.ui.screens.BrowseScreen
 import com.kompanion.app.ui.screens.CatalogsScreen
+import com.kompanion.app.ui.screens.LinkDialog
 import com.kompanion.app.ui.screens.QueueScreen
 import com.kompanion.app.ui.screens.SettingsScreen
 import com.kompanion.app.ui.theme.KompanionTheme
@@ -45,19 +47,37 @@ import com.kompanion.app.ui.theme.KompanionTheme
 private data class NavTab(val label: String, val icon: ImageVector)
 
 class MainActivity : ComponentActivity() {
+    private val viewModel: KompanionViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) handleShareIntent(intent)
         setContent {
             KompanionTheme {
-                KompanionApp()
+                KompanionApp(viewModel)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    /** "Share" → Kompanion from a browser or any app that shares a link as text. */
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND || intent.type?.startsWith("text/") != true) return
+        viewModel.onSharedText(
+            intent.getStringExtra(Intent.EXTRA_TEXT),
+            intent.getStringExtra(Intent.EXTRA_SUBJECT),
+        )
     }
 }
 
 @Composable
-private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
+private fun KompanionApp(vm: KompanionViewModel) {
     val state by vm.state.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -105,6 +125,17 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
         )
     }
 
+    if (state.showLinkDialog) {
+        LinkDialog(
+            state = state,
+            onUrlChange = vm::updateLinkUrl,
+            onTitleChange = vm::updateLinkTitle,
+            onAuthorChange = vm::updateLinkAuthor,
+            onSend = vm::queueLink,
+            onDismiss = vm::dismissLinkDialog,
+        )
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
@@ -134,6 +165,7 @@ private fun KompanionApp(vm: KompanionViewModel = viewModel()) {
                     onQueueBook = vm::queueBook,
                     onQuickAdd = vm::queueManualId,
                     isQueued = vm::isAlreadyQueued,
+                    onOpenLink = { vm.openLinkDialog() },
                 )
                 1 -> QueueScreen(
                     state = state,

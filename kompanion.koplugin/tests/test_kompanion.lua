@@ -468,6 +468,67 @@ test("oapen 403 produces a clear network refusal message", function()
     os.execute("rm -rf '" .. tmpDir .. "'")
 end)
 
+test("url source validates direct links and builds a sniffing candidate", function()
+    assertTrue(resolver.validateBookId("url", "https://example.org/books/a.epub"))
+    assertTrue(resolver.validateBookId("url", "HTTP://example.org/dl?id=5&fmt=pdf"))
+    assertTrue(resolver.validateBookId("url", "https://example.org/" .. string.rep("a", 2000)))
+    assertFalse(resolver.validateBookId("url", "https://example.org/" .. string.rep("a", 2040)))
+    assertFalse(resolver.validateBookId("url", "ftp://example.org/a.epub"))
+    assertFalse(resolver.validateBookId("url", "file:///etc/passwd"))
+    assertFalse(resolver.validateBookId("url", "https://user:pw@example.org/a.epub"))
+    assertFalse(resolver.validateBookId("url", "https://example.org/my book.epub"))
+    assertFalse(resolver.validateBookId("url", ""))
+
+    local c = resolver.resolveDownloadCandidates({ source = "url", book_id = "https://example.org/a.epub", format = "epub" }, {}, nil)
+    assertTrue(c[1].sniff, "url candidate must sniff the format")
+    assertEqual(c[1].url, "https://example.org/a.epub")
+    assertTrue(c[1].timeout >= 120)
+    assertTrue(c[1].file_id:match("^link%-%x%x%x%x%x%x%x%x$") ~= nil, tostring(c[1].file_id))
+
+    assertEqual(resolver.dispositionFilename("attachment; filename*=UTF-8''My%20Book.epub"), "My Book.epub")
+    assertEqual(resolver.dispositionFilename('attachment; filename="a.pdf"'), "a.pdf")
+    assertEqual(resolver.dispositionFilename("attachment; filename=b.mobi; size=3"), "b.mobi")
+    assertEqual(resolver.linkExtHint("https://x.org/dl/Book%20One.PDF?sig=1", nil), "pdf")
+    assertEqual(resolver.linkExtHint("https://x.org/dl?id=1", "attachment; filename=\"z.azw3\""), "azw3")
+end)
+
+test("url downloads detect the real format from magic bytes and reject web pages", function()
+    local zipEpub = "PK\003\004" .. string.rep("\0", 26) .. "mimetypeapplication/epub+zip" .. string.rep("x", 64)
+    local mobi = string.rep("\0", 60) .. "BOOKMOBI" .. string.rep("\0", 32)
+    local cases = {
+        { body = "%PDF-1.4\n" .. string.rep("p", 200), headers = { ["content-type"] = "application/octet-stream" }, ext = "pdf" },
+        { body = zipEpub, headers = { ["content-type"] = "application/octet-stream" }, ext = "epub" },
+        { body = mobi, headers = { ["content-disposition"] = 'attachment; filename="x.mobi"' }, ext = "mobi" },
+        { body = "<!DOCTYPE html><html><body>Login</body></html>", headers = { ["content-type"] = "text/html" }, err = "web page" },
+        { body = "PK\003\004" .. string.rep("z", 80), headers = {}, err = "ZIP archive" },
+        { status = 403, body = "denied", headers = {}, err = "needs a login" },
+    }
+    for i, case in ipairs(cases) do
+        local tmpDir = makeTempDir()
+        local fakeClient = http_mod.newClient({
+            request_fn = function()
+                return { status = case.status or 200, headers = case.headers, body = case.body }
+            end,
+        })
+        local ok, res = resolver.downloadItem({
+            source = "url", book_id = "https://example.org/get?id=" .. i, title = "Linked Book", author = "A. Writer", format = "epub",
+        }, tmpDir, {}, fakeClient)
+        if case.ext then
+            assertTrue(ok, "case " .. i .. ": " .. tostring(res))
+            assertTrue(res:match("%." .. case.ext .. "$") ~= nil, "case " .. i .. " saved as " .. tostring(res))
+            assertEqual(readFile(res), case.body)
+        else
+            assertFalse(ok, "case " .. i .. " should fail")
+            assertTrue(tostring(res):find(case.err, 1, true) ~= nil, "case " .. i .. ": " .. tostring(res))
+        end
+        local p = assert(io.popen("ls -A '" .. tmpDir .. "'"))
+        local listing = p:read("*a")
+        p:close()
+        assertTrue(not listing:find(".part", 1, true), "temp file left behind: " .. listing)
+        os.execute("rm -rf '" .. tmpDir .. "'")
+    end
+end)
+
 local updater = require("kompanion_updater")
 
 local function makeUpdaterClient(tag, fileBodies, opts)
@@ -527,7 +588,7 @@ test("updater compares semantic versions and reads _meta.lua version", function(
     assertEqual(updater.compareVersions("1.2.9", "1.10.0"), -1)
     assertEqual(updater.compareVersions("2.0", "1.9.9"), 1)
     assertEqual(updater.compareVersions("garbage", "1.0.0"), 0)
-    assertEqual(updater.currentVersion(pluginDir), "1.3.0")
+    assertEqual(updater.currentVersion(pluginDir), "1.4.0")
 end)
 
 test("updater installs verified files in place and cleans up staging", function()
@@ -835,7 +896,7 @@ test("mocked KOReader UI exercises Link Kindle (6-digit code), validation, safeC
         assertEqual(updateChecks, 1)
         assertTrue(lastConfirm ~= nil, "update prompt must be shown")
         assertTrue(lastConfirm.text:find("v9.9.9", 1, true) ~= nil)
-        assertTrue(lastConfirm.text:find("v1.3.0", 1, true) ~= nil)
+        assertTrue(lastConfirm.text:find("v1.4.0", 1, true) ~= nil)
         assertTrue(type(lastConfirm.ok_callback) == "function")
         lastConfirm = nil
 

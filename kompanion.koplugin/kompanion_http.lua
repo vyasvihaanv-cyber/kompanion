@@ -406,7 +406,7 @@ local DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024
 
 function M.newClient(opts)
     opts = opts or {}
-    local userAgent = opts.user_agent or "Kompanion-KOReader/1.3.0"
+    local userAgent = opts.user_agent or "Kompanion-KOReader/1.4.0"
     local maxRedirects = opts.max_redirects or 5
     local customRequestFn = opts.request_fn
 

@@ -69,6 +69,7 @@ fun BrowseScreen(
     onQueueBook: (BookSearchResult, String) -> Unit,
     onQuickAdd: (BookSource, String, String, String, String, String?, String?) -> Unit,
     isQueued: (BookSource, String) -> Boolean,
+    onOpenLink: () -> Unit = {},
 ) {
     var showQuickAdd by remember { mutableStateOf(false) }
 
@@ -83,7 +84,7 @@ fun BrowseScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Kompanion",
                     style = MaterialTheme.typography.headlineSmall,
@@ -95,10 +96,21 @@ fun BrowseScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            OutlinedButton(onClick = { showQuickAdd = true }) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Add ID")
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = onOpenLink,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Text("Link")
+                }
+                OutlinedButton(
+                    onClick = { showQuickAdd = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Add ID")
+                }
             }
         }
 
@@ -110,7 +122,7 @@ fun BrowseScreen(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            BookSource.entries.forEach { source ->
+            BookSource.entries.filter { it.searchable }.forEach { source ->
                 FilterChip(
                     selected = state.selectedSource == source,
                     onClick = { onSelectSource(source) },
@@ -362,7 +374,7 @@ private fun QuickAddBookDialog(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    BookSource.entries.forEach { s ->
+                    BookSource.entries.filter { it.searchable }.forEach { s ->
                         FilterChip(
                             selected = source == s,
                             onClick = { source = s },
@@ -383,6 +395,7 @@ private fun QuickAddBookDialog(
                                 BookSource.WIKISOURCE -> "e.g. en:Pride_and_Prejudice_(1817)"
                                 BookSource.OAPEN -> "OAPEN file (bitstream) UUID"
                                 BookSource.OPDS -> "OPDS entry <id>"
+                                BookSource.URL -> "https://example.org/book.epub"
                             }
                         )
                     },

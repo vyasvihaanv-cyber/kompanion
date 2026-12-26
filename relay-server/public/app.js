@@ -289,6 +289,7 @@ sourceSelect.addEventListener('change', () => {
     internet_archive: 'e.g. mobydickorwhale01melv',
     wikisource: 'e.g. en:Pride_and_Prejudice_(1817)',
     oapen: 'e.g. 3f1c2a9e-1b2c-4d5e-8f90-a1b2c3d4e5f6',
+    url: 'https://example.org/books/my-book.epub',
     opds: 'OPDS entry <id>',
   };
   bookIdInput.placeholder = placeholders[sourceSelect.value] || '';

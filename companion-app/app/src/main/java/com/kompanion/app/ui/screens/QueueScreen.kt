@@ -218,10 +218,12 @@ private fun QueueItemCard(
             }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "ID: ${item.bookId}",
+                text = if (item.source == "url") "Link: ${item.bookId}" else "ID: ${item.bookId}",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (item.source == "url") 1 else Int.MAX_VALUE,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             )
             if (!item.savedPath.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(4.dp))

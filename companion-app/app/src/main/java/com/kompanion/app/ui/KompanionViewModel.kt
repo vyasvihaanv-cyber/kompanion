@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.kompanion.app.core.catalog.GutenbergClient
 import com.kompanion.app.BuildConfig
 import com.kompanion.app.core.catalog.InternetArchiveClient
+import com.kompanion.app.core.catalog.LinkInfo
+import com.kompanion.app.core.catalog.LinkInspector
 import com.kompanion.app.core.catalog.OapenClient
 import com.kompanion.app.core.catalog.OpdsClient
 import com.kompanion.app.core.catalog.StandardEbooksClient
@@ -19,6 +21,8 @@ import com.kompanion.app.core.relay.RelayClient
 import com.kompanion.app.core.storage.SettingsStore
 import com.kompanion.app.core.update.AppRelease
 import com.kompanion.app.core.update.UpdateManager
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +55,13 @@ data class KompanionUiState(
     val isCheckingUpdate: Boolean = false,
     val updateProgress: Float? = null,
     val updateStatus: String? = null,
+    val showLinkDialog: Boolean = false,
+    val linkUrl: String = "",
+    val linkTitle: String = "",
+    val linkAuthor: String = "",
+    val linkInfo: LinkInfo? = null,
+    val isInspectingLink: Boolean = false,
+    val linkError: String? = null,
 )
 
 class KompanionViewModel(application: Application) : AndroidViewModel(application) {
@@ -63,6 +74,9 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
     private val updateManager = UpdateManager(application)
     private val opdsClient = OpdsClient()
     private val relayClient = RelayClient()
+    private val linkInspector = LinkInspector()
+    private var inspectJob: Job? = null
+    private var linkTitleEdited = false
 
     private val _state = MutableStateFlow(KompanionUiState())
     val state: StateFlow<KompanionUiState> = _state.asStateFlow()
@@ -122,6 +136,7 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
                             ?: throw IllegalStateException("Add an OPDS catalog in the Catalogs tab first.")
                         opdsClient.browseOrSearch(cat, query)
                     }
+                    BookSource.URL -> emptyList()
                 }
                 _state.update { it.copy(searchResults = results, isSearching = false) }
             } catch (e: Exception) {
@@ -136,7 +151,9 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun queueBook(book: BookSearchResult, format: String = "epub") {
+    fun queueBook(book: BookSearchResult, format: String = "epub") = enqueue(book, format, null)
+
+    private fun enqueue(book: BookSearchResult, format: String, onQueued: (() -> Unit)?) {
         val cfg = _state.value.relayConfig
         if (cfg.relayUrl.isBlank()) {
             _state.update { it.copy(snackbarMessage = "Set your Relay URL in Settings first.") }
@@ -145,12 +162,13 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 val resp = relayClient.enqueueBook(cfg, book, format)
-                val msg = if (resp.deduplicated) {
-                    "Already queued: ${book.title}"
-                } else {
-                    "Queued ID (${book.bookId}) for Kindle: ${book.title}"
+                val msg = when {
+                    resp.deduplicated -> "Already queued: ${book.title}"
+                    book.source == BookSource.URL -> "Link sent to Kindle: ${book.title}"
+                    else -> "Queued ID (${book.bookId}) for Kindle: ${book.title}"
                 }
                 _state.update { it.copy(snackbarMessage = msg) }
+                onQueued?.invoke()
                 refreshQueue()
             } catch (e: Exception) {
                 _state.update {
@@ -179,6 +197,116 @@ class KompanionViewModel(application: Application) : AndroidViewModel(applicatio
             acquisitionPath = acquisitionPath?.trim()?.ifEmpty { null },
         )
         queueBook(book, format)
+    }
+
+    // ---- Direct download links (pasted or shared from the browser) ----
+
+    fun openLinkDialog(prefillUrl: String = "", prefillTitle: String = "") {
+        linkTitleEdited = prefillTitle.isNotBlank()
+        _state.update {
+            it.copy(
+                showLinkDialog = true,
+                linkUrl = prefillUrl,
+                linkTitle = prefillTitle,
+                linkAuthor = "",
+                linkInfo = null,
+                linkError = null,
+                isInspectingLink = false,
+            )
+        }
+        if (prefillUrl.isNotBlank()) scheduleLinkInspection(prefillUrl, immediate = true)
+    }
+
+    fun dismissLinkDialog() {
+        inspectJob?.cancel()
+        _state.update { it.copy(showLinkDialog = false, isInspectingLink = false) }
+    }
+
+    fun updateLinkUrl(text: String) {
+        _state.update { it.copy(linkUrl = text, linkInfo = null, linkError = null) }
+        scheduleLinkInspection(text, immediate = false)
+    }
+
+    fun updateLinkTitle(text: String) {
+        linkTitleEdited = text.isNotBlank()
+        _state.update { it.copy(linkTitle = text) }
+    }
+
+    fun updateLinkAuthor(text: String) {
+        _state.update { it.copy(linkAuthor = text) }
+    }
+
+    private fun scheduleLinkInspection(raw: String, immediate: Boolean) {
+        inspectJob?.cancel()
+        val url = LinkInspector.normalizeUrl(raw)
+        if (url == null) {
+            _state.update {
+                it.copy(
+                    isInspectingLink = false,
+                    linkError = if (raw.isBlank()) null else "Paste a full http(s) download link.",
+                )
+            }
+            return
+        }
+        if (!linkTitleEdited) {
+            LinkInspector.titleFromFileName(LinkInspector.fileNameFromUrl(url))?.let { t ->
+                _state.update { it.copy(linkTitle = t) }
+            }
+        }
+        inspectJob = viewModelScope.launch {
+            if (!immediate) delay(600)
+            _state.update { it.copy(isInspectingLink = true, linkError = null) }
+            try {
+                val info = linkInspector.inspect(url)
+                val derived = LinkInspector.titleFromFileName(info.fileName)
+                _state.update {
+                    it.copy(
+                        isInspectingLink = false,
+                        linkInfo = info,
+                        linkTitle = if (!linkTitleEdited && derived != null) derived else it.linkTitle,
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The phone may be blocked where the Kindle isn't; still allow sending.
+                _state.update {
+                    it.copy(isInspectingLink = false, linkError = "Couldn't check the link from this phone (${e.message}). You can still send it.")
+                }
+            }
+        }
+    }
+
+    fun queueLink() {
+        val s = _state.value
+        val url = LinkInspector.normalizeUrl(s.linkUrl)
+        if (url == null) {
+            _state.update { it.copy(linkError = "Paste a full http(s) download link.") }
+            return
+        }
+        val format = LinkInspector.relayFormatHint(url, s.linkInfo)
+        val title = s.linkTitle.trim().ifEmpty {
+            LinkInspector.titleFromFileName(s.linkInfo?.fileName ?: LinkInspector.fileNameFromUrl(url))
+                ?: "Linked book"
+        }.take(300)
+        val book = BookSearchResult(
+            source = BookSource.URL,
+            bookId = url,
+            title = title,
+            author = s.linkAuthor.trim().take(300),
+            availableFormats = listOf(format),
+        )
+        enqueue(book, format) { dismissLinkDialog() }
+    }
+
+    /** Text shared to Kompanion from another app (e.g. "Share link" in a browser). */
+    fun onSharedText(text: String?, subject: String?) {
+        val url = LinkInspector.normalizeUrl(text)
+        if (url == null) {
+            _state.update { it.copy(snackbarMessage = "No http(s) link found in the shared text.") }
+            return
+        }
+        openLinkDialog(url, subject?.trim()?.take(300).orEmpty())
     }
 
     fun setQueueFilter(filter: String) {

@@ -1,6 +1,7 @@
 -- Kompanion ID-to-download-URL resolver and downloader (Lua 5.1 / LuaJIT compatible).
 -- Supports ONLY: gutenberg, standard_ebooks, internet_archive, wikisource, oapen,
--- and generic OPDS 1.2 catalogs.
+-- generic OPDS 1.2 catalogs, and "url" (a user-supplied public direct download
+-- link; the real format is detected from the file's magic bytes).
 
 local http_mod = require("kompanion_http")
 
@@ -19,9 +20,33 @@ local function hasDotDot(str)
     return false
 end
 
+M.MAX_URL_LENGTH = 2048
+
+-- Direct download links: http(s) only, no whitespace/control chars, no user:pass@.
+function M.validateDirectUrl(url)
+    if type(url) ~= "string" or url == "" or #url > M.MAX_URL_LENGTH then
+        return false, "Direct link must be 1-" .. M.MAX_URL_LENGTH .. " characters"
+    end
+    if url:find("[%s%c]") then
+        return false, "Direct link contains spaces or control characters"
+    end
+    local rest = url:match("^[Hh][Tt][Tt][Pp][Ss]?://(.+)$")
+    if not rest then
+        return false, "Direct link must start with http:// or https://"
+    end
+    local host = rest:match("^([^/?#]+)")
+    if not host or host:find("@", 1, true) then
+        return false, "Direct link has an invalid host"
+    end
+    return true
+end
+
 function M.validateBookId(source, book_id)
     if type(source) ~= "string" or type(book_id) ~= "string" then
         return false, "Source and book_id must be strings"
+    end
+    if source == "url" then
+        return M.validateDirectUrl(book_id)
     end
     if book_id == "" or #book_id > 256 then
         return false, "book_id must be non-empty and <= 256 chars"
@@ -71,6 +96,87 @@ function M.validateBookId(source, book_id)
     end
 end
 
+M.BOOK_EXTENSIONS = {
+    epub = true, pdf = true, mobi = true, azw3 = true, fb2 = true, djvu = true, cbz = true,
+}
+
+-- Small, dependency-free 32-bit string hash (used for stable link filenames).
+function M.shortHash(str)
+    local h = 5381
+    for i = 1, #str do
+        h = (h * 33 + str:byte(i)) % 4294967296
+    end
+    return string.format("%08x", h)
+end
+
+local function urlDecode(s)
+    return (s:gsub("%%(%x%x)", function(hx) return string.char(tonumber(hx, 16)) end))
+end
+
+-- Filename from a Content-Disposition header, if any.
+function M.dispositionFilename(header)
+    if type(header) ~= "string" or header == "" then return nil end
+    local star = header:match("[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]%*%s*=%s*[^']*'[^']*'([^;]+)")
+    if star then return urlDecode(star:gsub("%s+$", "")) end
+    local quoted = header:match('[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]%s*=%s*"([^"]+)"')
+    if quoted then return quoted end
+    local bare = header:match("[Ff][Ii][Ll][Ee][Nn][Aa][Mm][Ee]%s*=%s*([^;%s]+)")
+    return bare
+end
+
+local function extOf(name)
+    if type(name) ~= "string" then return nil end
+    local ext = name:match("%.([%w]+)$")
+    return ext and ext:lower() or nil
+end
+
+-- Extension hint from Content-Disposition filename, else the URL path.
+function M.linkExtHint(url, disposition)
+    local fromDisp = extOf(M.dispositionFilename(disposition))
+    if fromDisp then return fromDisp end
+    local path = (url or ""):gsub("[?#].*$", "")
+    return extOf(urlDecode(path:match("([^/]*)$") or ""))
+end
+
+-- Detects the real book format from the first bytes of a downloaded file.
+-- Returns ext or nil, reason. Hints only break ties (e.g. ZIP-based formats).
+function M.detectBookFormat(path, extHint, contentType)
+    local f = io.open(path, "rb")
+    if not f then return nil, "Downloaded file is missing" end
+    local head = f:read(4096) or ""
+    f:close()
+    extHint = extHint or ""
+    contentType = (contentType or ""):lower()
+
+    if head:sub(1, 1024):find("%PDF-", 1, true) then
+        return "pdf"
+    end
+    if head:sub(1, 4) == "PK\003\004" then
+        if head:find("mimetypeapplication/epub+zip", 1, true)
+            or extHint == "epub" or contentType:find("epub", 1, true) then
+            return "epub"
+        end
+        if extHint == "cbz" then
+            return "cbz"
+        end
+        return nil, "Link is a ZIP archive, not an EPUB"
+    end
+    if head:sub(61, 68) == "BOOKMOBI" then
+        return (extHint == "azw3") and "azw3" or "mobi"
+    end
+    if head:sub(1, 8) == "AT&TFORM" then
+        return "djvu"
+    end
+    if head:find("<FictionBook", 1, true) then
+        return "fb2"
+    end
+    local lower = head:sub(1, 512):lower():gsub("^%s+", "")
+    if lower:sub(1, 9) == "<!doctype" or lower:sub(1, 5) == "<html" then
+        return nil, "Link opened a web page, not a book file. Use a direct download link."
+    end
+    return nil, "Link did not return an EPUB, PDF, MOBI/AZW3, FB2, DJVU or CBZ file"
+end
+
 function M.sanitizeFilename(author, title, book_id, ext)
     local function clean(s)
         s = tostring(s or "")
@@ -84,7 +190,7 @@ function M.sanitizeFilename(author, title, book_id, ext)
     local cleanTitle = clean(title)
     local cleanId = clean(book_id):gsub("[^A-Za-z0-9._-]", "_")
     local cleanExt = clean(ext or "epub"):lower()
-    if cleanExt ~= "pdf" and cleanExt ~= "epub" then
+    if not M.BOOK_EXTENSIONS[cleanExt] then
         cleanExt = "epub"
     end
 
@@ -296,6 +402,18 @@ function M.resolveDownloadCandidates(item, catalogs, http_client)
         return candidates, nil
     end
 
+    if source == "url" then
+        candidates[#candidates + 1] = {
+            url = bookId,
+            ext = nil,
+            headers = { ["Accept"] = "application/epub+zip,application/pdf,application/octet-stream;q=0.9,*/*;q=0.5" },
+            timeout = 180,
+            sniff = true,
+            file_id = "link-" .. M.shortHash(bookId),
+        }
+        return candidates, nil
+    end
+
     if source == "wikisource" then
         local lang, title = bookId:match("^([a-z][a-z%-]+):(.+)$")
         candidates[#candidates + 1] = {
@@ -499,8 +617,46 @@ function M.downloadItem(item, download_dir, catalogs, http_client)
     local cleanDir = download_dir:gsub("/+$", "")
     local lastErr = "All download candidates failed"
 
+    local function finalize(partPath, targetPath)
+        os.remove(targetPath)
+        local rnOk, rnErr = os.rename(partPath, targetPath)
+        if rnOk then
+            return true, targetPath
+        end
+        os.remove(partPath)
+        lastErr = "Failed to finalize file: " .. tostring(rnErr)
+        return false, nil
+    end
+
+    -- Direct links: unknown format until the bytes arrive, so sniff it.
+    local function trySniffCandidate(cand)
+        local partPath = cleanDir .. "/." .. cand.file_id .. ".part"
+        local ok, resp, dlErr = client.downloadToFile(cand.url, partPath, cand.headers, { timeout = cand.timeout })
+        if not ok then
+            os.remove(partPath)
+            lastErr = tostring(dlErr or "download failed")
+            if lastErr == "HTTP 401" or lastErr == "HTTP 403" then
+                lastErr = "Link needs a login or blocked this device (" .. lastErr .. "). Use a public direct download link."
+            end
+            return false, nil
+        end
+        local headers = (resp and resp.headers) or {}
+        local hint = M.linkExtHint(cand.url, headers["content-disposition"])
+        local ext, why = M.detectBookFormat(partPath, hint, headers["content-type"])
+        if not ext then
+            os.remove(partPath)
+            lastErr = why
+            return false, nil
+        end
+        local filename = M.sanitizeFilename(item.author, item.title, cand.file_id, ext)
+        return finalize(partPath, cleanDir .. "/" .. filename)
+    end
+
     local function tryCandidate(cand)
-        local filename = M.sanitizeFilename(item.author, item.title, item.book_id, cand.ext)
+        if cand.sniff then
+            return trySniffCandidate(cand)
+        end
+        local filename = M.sanitizeFilename(item.author, item.title, cand.file_id or item.book_id, cand.ext)
         local targetPath = cleanDir .. "/" .. filename
         local partPath = targetPath .. ".part"
 

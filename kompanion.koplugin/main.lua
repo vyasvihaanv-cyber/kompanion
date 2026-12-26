@@ -531,9 +531,13 @@ function Kompanion:openQueueMenu()
                 if slim.author and slim.author ~= "" then
                     label = label .. " — " .. tostring(slim.author)
                 end
+                local idText = tostring(slim.book_id or "")
+                if slim.source == "url" then
+                    idText = idText:match("^%a+://([^/?#]+)") or "link"
+                end
                 entries[#entries + 1] = {
                     text = label,
-                    mandatory = tostring(slim.source or "") .. ":" .. tostring(slim.book_id or ""),
+                    mandatory = tostring(slim.source or "") .. ":" .. idText,
                     callback = function()
                         self:safeCall(function()
                             UIManager:close(menuWidget)
